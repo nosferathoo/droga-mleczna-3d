@@ -21,6 +21,7 @@ uniform sampler3D nz;
 uniform vec2 res;
 uniform vec3 cp, cf, cr, cu;
 uniform float fy, time, tm, BULGE_GAIN;
+uniform vec2 pj;   // przesunięcie podpikselowe (antyaliasing przy uśrednianiu klatek)
 out vec4 o;
 const float HALF = 0.6;     // pole ramion obejmuje [-0.6,0.6]^2
 const float YB = 0.18;      // obszar liczenia |y|<YB
@@ -79,7 +80,7 @@ float bulgeD(vec3 p){
 }
 
 void main(){
-  vec2 uv = (2.0 * gl_FragCoord.xy - res) / res.y;
+  vec2 uv = (2.0 * (gl_FragCoord.xy + pj) - res) / res.y;
   vec3 rd = normalize(cf + (uv.x * fy) * cr + (uv.y * fy) * cu);
   vec3 ro = cp;
   pxa = 2.0 * fy / res.y;
@@ -95,7 +96,7 @@ void main(){
   else { float s = sqrt(D); t0 = max(t0, (-B - s) / A); t1 = min(t1, (-B + s) / A); }
   vec3 col = vec3(0.0);
   if (t1 > t0) {
-    const int N = 90;
+    const int N = 170;
     float a = max(t0, 0.0004), b = max(t1, a * 1.001);
     float la = log(a), lb = log(b);
     float jit = hash(gl_FragCoord.xy + fract(time) * 17.0);
@@ -117,8 +118,14 @@ void main(){
       // ---- zgrubienie centralne i poprzeczka (prawdziwa bryła 3D)
       float bd = bulgeD(pm);
       if (bd > 1e-4) {
-        float nb = fbm3(vec3(pm.x, pm.y * 1.3, pm.z) * 70.0 / 64.0, 3);
-        em += vec3(1.00, 0.72, 0.46) * 260.0 * BULGE_GAIN * bd * (0.8 + 0.4 * nb) * dt;
+        float fpb = max(0.5 * (tp + tn) * pxa, 1e-7);
+        int ob = clamp(1 + int(floor(log2(1.0 / (fpb * 2.0 * 90.0)))), 2, 7);
+        float nb = fbm3(vec3(pm.x, pm.y * 1.3, pm.z) * 90.0 / 64.0 + 3.7, ob);
+        float grain = mix(0.55, 1.45, stretch(nb, 2.2));             // ziarnistość gęstego pola gwiazd
+        // kolor: białożółte jądro, pomarańczowe obrzeża (stare, bogate w metale gwiazdy)
+        float rr = length(pm / vec3(1.0, 0.8, 1.0));
+        vec3 cB = mix(vec3(1.00, 0.90, 0.74), vec3(1.00, 0.66, 0.38), smoothstep(0.01, 0.09, rr));
+        em += cB * 260.0 * BULGE_GAIN * bd * grain * dt;
       }
 
       // ---- dysk
@@ -129,33 +136,46 @@ void main(){
       float wTk  = wG(y0, y1, yw, hThickD(r), dt);
       float wYg  = wG(y0, y1, ywg, hy, dt);
       float wD   = wG(y0, y1, ywg, hd, dt);
-      if (r < 0.58 && (wOld + wTk + wYg) > 1e-5) {
+      if (r < 0.58 && (wOld + wTk + wYg + wD) > 1e-5) {
         vec2 q2 = vec2(ps.x, -ps.z);
         float lodF = clamp(log2(fp / sqrt(max(abs(rd.y), 0.05)) * 1024.0 / (2.0 * HALF)), 0.0, 6.0);
         vec4 f = textureLod(fld, q2 / (2.0 * HALF) + 0.5, lodF);
         float glow = f.r * 4.0, band = f.g, lane = f.b * 2.0, pk = f.a * 2.0;
         // szum 3D: liczba oktaw rośnie, gdy podchodzimy bliżej
         float k0 = 55.0;
-        int oct = clamp(1 + int(floor(log2(1.0 / (fp * 3.0 * k0)))), 2, 6);
+        int oct = clamp(1 + int(floor(log2(1.0 / (fp * 2.0 * k0)))), 2, 8);
         vec3 P = vec3(ps.x, ps.y * 1.8, ps.z) * k0 / 64.0;
         float nA = fbm3(P, oct);
-        float nB = fbm3(P * 2.7 + 5.1, clamp(oct - 2, 2, 4));
-        float nR = 1.0 - abs(2.0 * fbm3(P * 1.9 + 9.3, clamp(oct - 1, 2, 5)) - 1.0);   // grzbiety: włókna pyłu
+        float nB = fbm3(P * 2.7 + 5.1, clamp(oct - 1, 2, 7));
+        float nR = 1.0 - abs(2.0 * fbm3(P * 1.9 + 9.3, clamp(oct, 2, 8)) - 1.0);   // grzbiety: włókna pyłu
         float cA = stretch(nA, 2.6), cB = stretch(nB, 2.8);
         // stare gwiazdy (gładko, dysk cienki + gruby), młode gwiazdy w ramionach (grudkowato), obszary HII
-        vec3 cDisk = mix(vec3(1.00, 0.95, 1.04), vec3(0.95, 0.92, 1.11), smoothstep(0.08, 0.17, r));
-        cDisk = mix(cDisk, vec3(0.90, 0.95, 1.13), smoothstep(0.30, 0.46, r));
+        // stary dysk: ciepły w środku, coraz bardziej neutralny na zewnątrz
+        vec3 cDisk = mix(vec3(1.00, 0.82, 0.62), vec3(1.00, 0.93, 0.84), smoothstep(0.08, 0.20, r));
+        cDisk = mix(cDisk, vec3(0.92, 0.93, 1.00), smoothstep(0.24, 0.44, r));
         float ft = fThick(r);
-        em += cDisk * glow * (0.45 + 0.6 * cA) * ((1.0 - ft) * wOld + ft * wTk);
-        em += vec3(0.70, 0.84, 1.18) * band * 1.5 * smoothstep(0.30, 0.75, cA) * wYg;
-        float hii = band * min(pk, 1.5) * pow(smoothstep(0.62, 0.92, cB), 2.0);
-        em += vec3(1.35, 0.40, 0.70) * hii * 2.4 * wG(y0, y1, ywg, hy * 0.6, dt);
+        em += cDisk * glow * (0.30 + 0.6 * cA) * ((1.0 - ft) * wOld + ft * wTk);
+        // młode gwiazdy: niebieskie, grudkowate, z jasnymi gromadami otwartymi
+        float kn = fbm3(P * 6.1 + 2.3, clamp(oct - 2, 2, 6));
+        float clus = pow(smoothstep(0.62, 0.95, stretch(kn, 2.8)), 3.0) * smoothstep(0.35, 0.7, cA);
+        vec3 cY = vec3(0.56, 0.74, 1.30);
+        em += cY * band * (2.2 * smoothstep(0.25, 0.75, cA) + 9.0 * clus) * wYg;
+        // obszary HII: zwarte, jaskrawe węzły z czerwono-różową otoczką (Hα), przy wewnętrznym brzegu ramion
+        float hh = fbm3(P * 4.3 + 7.7, clamp(oct - 1, 2, 7));
+        float hs = stretch(hh, 3.0);
+        float core = pow(smoothstep(0.65, 0.97, hs), 3.0), halo = smoothstep(0.45, 0.85, hs);
+        float hii = band * min(pk, 1.5) * (0.4 + 0.6 * smoothstep(0.3, 0.8, cB));
+        em += (vec3(1.70, 0.42, 0.62) * (0.35 * halo + 6.0 * core) + vec3(0.9, 0.9, 1.2) * 4.0 * core * core) * hii * wG(y0, y1, ywg, hy * 0.6, dt);
         // pył: pasma przy wewnętrznych brzegach ramion + rozproszony w ramionach, porwany w 3D na włókna
         float fil = mix(0.25, 1.9, smoothstep(0.45, 0.9, nR)) * mix(0.4, 1.3, cA);
-        tau = (lane * 2.6 + band * 0.35 + glow * 0.08) * fil * wD;
+        // pasma pyłu na przednich krawędziach poprzeczki (jak w galaktykach z poprzeczką)
+        vec2 bb = barXY(ps.xz);
+        float off = sign(bb.x) * (0.014 + 0.9 * bb.x * bb.x);
+        float bl = exp(-pow((bb.y - off) / 0.0055, 2.0)) * smoothstep(0.015, 0.035, abs(bb.x)) * smoothstep(0.16, 0.10, abs(bb.x));
+        tau = (lane * 2.6 + band * 0.35 + glow * 0.045 + 0.10 * smoothstep(0.50, 0.15, r) + bl * 3.0) * fil * wD;
       }
-      vec3 tr = exp(-tau * vec3(1.0, 1.3, 1.7));
-      em *= smoothstep(0.002, 0.025, 0.5 * (tp + tn));   // bliskie gwiazdy widać jako punkty, nie jako mgłę
+      vec3 tr = exp(-tau * vec3(1.0, 1.22, 1.5));
+      em *= smoothstep(0.004, 0.05, 0.5 * (tp + tn));   // bliskie gwiazdy widać jako punkty, nie jako mgłę
       col += T * em * (tr + 1.0) * 0.5;
       T *= tr;
       tp = tn;
@@ -319,13 +339,31 @@ void main(){
   o = vec4(clamp(glow / 4.0, 0.0, 1.0), clamp(band, 0.0, 1.0), clamp(tau / 2.0, 0.0, 1.0), clamp(bPk / 2.0, 0.0, 1.0));
 }
 </script>
+<script id="accFS" type="x-shader">#version 300 es
+precision highp float;
+uniform sampler2D cur, prev; uniform float w; out vec4 o;
+void main(){ ivec2 p = ivec2(gl_FragCoord.xy);
+  o = mix(texelFetch(prev, p, 0), texelFetch(cur, p, 0), w); }
+</script>
 <script id="toneFS" type="x-shader">#version 300 es
 precision highp float;
 uniform sampler2D src, ex; uniform vec2 scr; out vec4 o;
 void main(){
   float e = texelFetch(ex, ivec2(0), 0).r;
-  vec3 c = texture(src, gl_FragCoord.xy / scr).rgb * e;
-  c = 1.0 - exp(-c); o = vec4(c, 1.0); }
+  vec2 u = gl_FragCoord.xy / scr;
+  vec3 c = texture(src, u).rgb;
+  // poświata (bloom) z kolejnych poziomów mipmap
+  vec3 b = textureLod(src, u, 2.0).rgb * 0.30 + textureLod(src, u, 3.5).rgb * 0.30
+         + textureLod(src, u, 5.0).rgb * 0.25 + textureLod(src, u, 6.5).rgb * 0.15;
+  c = (c + 0.22 * b) * e;
+  c = 1.0 - exp(-c);
+  // lekkie nasycenie i krzywa kontrastu
+  float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+  c = max(mix(vec3(l), c, 1.08), 0.0);
+  c = c * c * (3.0 - 2.0 * c) * 0.35 + c * 0.65;
+  // dithering przeciw pasmom
+  c += (fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) - 0.5) / 255.0;
+  o = vec4(c, 1.0); }
 </script>
 <script id="expFS" type="x-shader">#version 300 es
 precision highp float;
@@ -384,7 +422,7 @@ function prog(vs,fs){const p=gl.createProgram();gl.attachShader(p,sh(gl.VERTEX_S
  if(!gl.getProgramParameter(p,gl.LINK_STATUS))fail('Błąd linkowania: '+gl.getProgramInfoLog(p));
  const u={};const n=gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS);for(let i=0;i<n;i++){const k=gl.getActiveUniform(p,i).name;u[k]=gl.getUniformLocation(p,k);}p.u=u;return p;}
 const $=id=>document.getElementById(id).textContent;
-const pVol=prog(VS,$('volFS')),pTone=prog(VS,$('toneFS')),pStar=prog($('starVS'),$('starFS')),pExp=prog(VS,$('expFS')),pBake=prog(VS,$('bakeFS'));
+const pVol=prog(VS,$('volFS')),pTone=prog(VS,$('toneFS')),pStar=prog($('starVS'),$('starFS')),pExp=prog(VS,$('expFS')),pBake=prog(VS,$('bakeFS')),pAcc=prog(VS,$('accFS'));
 // pełnoekranowy trójkąt
 const vaoQ=gl.createVertexArray();gl.bindVertexArray(vaoQ);
 const qb=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,qb);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
@@ -459,6 +497,13 @@ const exT=[0,1].map(()=>{const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D
  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);return t;});
 const exF=exT.map(t=>{const f=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,f);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,t,0);return f;});
 gl.bindFramebuffer(gl.FRAMEBUFFER,null);let exI=0,exFirst=true;
+const acT=[null,null],acF=[null,null];let acI=0,acN=0,acKey='',frameNo=0;
+function mkHDR(t,W,H){gl.bindTexture(gl.TEXTURE_2D,t);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA16F,W,H,0,gl.RGBA,gl.HALF_FLOAT,null);
+ gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+ gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);}
+function ensureAcc(W,H){for(let i=0;i<2;i++){if(!acT[i]){acT[i]=gl.createTexture();acF[i]=gl.createFramebuffer();}
+ mkHDR(acT[i],W,H);gl.bindFramebuffer(gl.FRAMEBUFFER,acF[i]);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,acT[i],0);}
+ gl.bindFramebuffer(gl.FRAMEBUFFER,null);acN=0;}
 function ensureFBO(W,H){
  if(!hasFloat)return false;
  if(fbo&&fW==W&&fH==H)return true;
@@ -466,7 +511,7 @@ function ensureFBO(W,H){
  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA16F,W,H,0,gl.RGBA,gl.HALF_FLOAT,null);
  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
  if(!fbo)fbo=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,fbo);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,fTex,0);
- const ok=gl.checkFramebufferStatus(gl.FRAMEBUFFER)===gl.FRAMEBUFFER_COMPLETE;gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+ const ok=gl.checkFramebufferStatus(gl.FRAMEBUFFER)===gl.FRAMEBUFFER_COMPLETE;gl.bindFramebuffer(gl.FRAMEBUFFER,null);if(ok)ensureAcc(W,H);
  fW=W;fH=H;return ok;}
 
 // --- kamera: orbita wokół punktu docelowego; przy małym dystansie działa jak lot
@@ -505,7 +550,7 @@ for(const b of document.querySelectorAll('#pad button')){const k=+b.dataset.k;
 function persp(fy,asp,n,f){return [1/(fy*asp),0,0,0, 0,1/fy,0,0, 0,0,(f+n)/(n-f),-1, 0,0,2*f*n/(n-f),0];}
 function mul(a,b){const o=new Array(16).fill(0);for(let i=0;i<4;i++)for(let j=0;j<4;j++)for(let k=0;k<4;k++)o[j*4+i]+=a[k*4+i]*b[j*4+k];return o;}
 
-const DPR=Math.min(devicePixelRatio||1,1.25);
+const DPR=Math.min(devicePixelRatio||1,1.5);
 let upOK=0,lastDt=0.016,t0=performance.now(),last=t0,expo=1,scale=1,fpsAcc=0,fpsN=0;
 function loop(now){
  if(gl.isContextLost())return;
@@ -513,8 +558,8 @@ function loop(now){
  // adaptacja rozdzielczości do wydajności
  // adaptacja rozdzielczości: tylko przy wyraźnym spadku/zapasie i z przerwą, żeby nie „pływała”
  fpsAcc+=dt;fpsN++;if(fpsN>=45){const fps=fpsN/fpsAcc;
-  if(fps<32&&scale>0.5){scale=Math.max(0.5,scale-0.1);upOK=0;}
-  else if(fps>58){if(++upOK>=4&&scale<1){scale=Math.min(1,scale+0.1);upOK=0;}}else upOK=0;
+  if(fps<12&&scale>0.7){scale=Math.max(0.7,scale-0.1);upOK=0;}
+  else if(fps>30){if(++upOK>=2&&scale<1){scale=Math.min(1,scale+0.1);upOK=0;}}else upOK=0;
   fpsAcc=0;fpsN=0;}
  const W=Math.max(1,cv.clientWidth*DPR|0),H=Math.max(1,cv.clientHeight*DPR|0);if(cv.width!=W||cv.height!=H){cv.width=W;cv.height=H;}
  const rw=Math.max(1,W*scale|0),rh=Math.max(1,H*scale|0);
@@ -532,6 +577,9 @@ function loop(now){
  gl.useProgram(pVol);gl.bindVertexArray(vaoQ);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,fldTex);
  gl.uniform1i(pVol.u.fld,0);gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_3D,nzTex);gl.uniform1i(pVol.u.nz,1);gl.activeTexture(gl.TEXTURE0);gl.uniform2f(pVol.u.res,useF?rw:W,useF?rh:H);gl.uniform3fv(pVol.u.cp,B.p);gl.uniform3fv(pVol.u.cf,B.f);gl.uniform3fv(pVol.u.cr,B.r);gl.uniform3fv(pVol.u.cu,B.u);
  gl.uniform1f(pVol.u.fy,fy);gl.uniform1f(pVol.u.time,(now-t0)/1000);gl.uniform1f(pVol.u.tm,useF?0:1);gl.uniform1f(pVol.u.BULGE_GAIN,window.BG||1.0);
+ const ck=[...B.p,...B.f,rw,rh].map(v=>v.toFixed(6)).join();if(ck!==acKey){acKey=ck;acN=0;}
+ frameNo++;const hal=(i,b)=>{let f=1,r=0;while(i>0){f/=b;r+=f*(i%b);i=Math.floor(i/b);}return r;};
+ gl.uniform2f(pVol.u.pj,acN?hal(frameNo,2)-0.5:0,acN?hal(frameNo,3)-0.5:0);
  gl.drawArrays(gl.TRIANGLES,0,3);
  // gwiazdy
  const view=[B.r[0],B.u[0],-B.f[0],0, B.r[1],B.u[1],-B.f[1],0, B.r[2],B.u[2],-B.f[2],0,
@@ -542,7 +590,12 @@ function loop(now){
  requestAnimationFrame(loop);}
 function drawFinal(useF,W,H,rw,rh,vp,B){
  if(useF){ // tonemapping z HDR (z przeskalowaniem do pełnej rozdzielczości)
-  gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,fTex);
+  // uśrednianie klatek, gdy kamera stoi (znika szum próbkowania)
+  const an=1-acI;gl.bindFramebuffer(gl.FRAMEBUFFER,acF[an]);gl.viewport(0,0,rw,rh);gl.useProgram(pAcc);gl.bindVertexArray(vaoQ);
+  gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,fTex);gl.uniform1i(pAcc.u.cur,0);
+  gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,acT[acI]);gl.uniform1i(pAcc.u.prev,1);
+  gl.uniform1f(pAcc.u.w,1/Math.min(++acN,256));gl.drawArrays(gl.TRIANGLES,0,3);acI=an;
+  gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,acT[acI]);
   gl.generateMipmap(gl.TEXTURE_2D);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);
   // ekspozycja: 1 piksel, wygładzana w czasie
   const nx=1-exI;gl.bindFramebuffer(gl.FRAMEBUFFER,exF[nx]);gl.viewport(0,0,1,1);gl.useProgram(pExp);gl.bindVertexArray(vaoQ);

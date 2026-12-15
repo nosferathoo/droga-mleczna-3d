@@ -418,16 +418,14 @@ void main(){
 precision highp float;
 uniform sampler2D src, prev; uniform float L, k; out vec4 o;
 void main(){
-  float avg = max(dot(textureLod(src, vec2(0.5), 20.0).rgb, vec3(0.3, 0.55, 0.15)), 1e-4);
-  float mx = 0.0;
-  for (int j = 0; j < 64; j++) for (int i = 0; i < 64; i++)
-    mx = max(mx, dot(textureLod(src, (vec2(i, j) + 0.5) / 64.0, L).rgb, vec3(0.3, 0.55, 0.15)));
-  // średnia jasność „jasnej części” kadru (>25% maksimum)
-  float sb = 0.0, nb = 0.0;
+  // jasność „jasnej części” kadru: średnia ważona jasnością (ciągła, bez progów)
+  float s1 = 0.0, s2 = 0.0;
   for (int j = 0; j < 64; j++) for (int i = 0; i < 64; i++) {
     float l = dot(textureLod(src, (vec2(i, j) + 0.5) / 64.0, L).rgb, vec3(0.3, 0.55, 0.15));
-    if (l > 0.25 * mx) { sb += l; nb += 1.0; } }
-  float ea = clamp(0.32 / avg, 0.04, 1.2), em = 1.6 / max(sb / max(nb, 1.0), 1e-4);
+    s1 += l; s2 += l * l; }
+  // średnia z tej samej siatki (najwyższy poziom mipmapy tekstury o dowolnym rozmiarze nie jest dokładną średnią)
+  float avg = max(s1 / 4096.0, 1e-4);
+  float ea = clamp(0.32 / avg, 0.04, 1.2), em = 1.6 / max(s2 / max(s1, 1e-6), 1e-4);
   float e = ea * min(1.0, pow(em / ea, 0.75));
   float p = texelFetch(prev, ivec2(0), 0).r;
   o = vec4(k >= 1.0 || p <= 0.0 ? e : exp(mix(log(p), log(e), k)), 0, 0, 1);
@@ -608,12 +606,16 @@ function persp(fy,asp,n,f){return [1/(fy*asp),0,0,0, 0,1/fy,0,0, 0,0,(f+n)/(n-f)
 function mul(a,b){const o=new Array(16).fill(0);for(let i=0;i<4;i++)for(let j=0;j<4;j++)for(let k=0;k<4;k++)o[j*4+i]+=a[k*4+i]*b[j*4+k];return o;}
 
 const DPR=Math.min(devicePixelRatio||1,1.25);
-let lastDt=0.016,t0=performance.now(),last=t0,expo=1,scale=1,fpsAcc=0,fpsN=0;
+let upOK=0,lastDt=0.016,t0=performance.now(),last=t0,expo=1,scale=1,fpsAcc=0,fpsN=0;
 function loop(now){
  if(gl.isContextLost())return;
  const dt=Math.min(Math.max((now-last)/1000,0),0.1);last=now;lastDt=dt;
  // adaptacja rozdzielczości do wydajności
- fpsAcc+=dt;fpsN++;if(fpsN>=30){const fps=fpsN/fpsAcc;if(fps<40&&scale>0.5)scale-=0.1;else if(fps>57&&scale<1)scale+=0.1;fpsAcc=0;fpsN=0;}
+ // adaptacja rozdzielczości: tylko przy wyraźnym spadku/zapasie i z przerwą, żeby nie „pływała”
+ fpsAcc+=dt;fpsN++;if(fpsN>=45){const fps=fpsN/fpsAcc;
+  if(fps<32&&scale>0.5){scale=Math.max(0.5,scale-0.1);upOK=0;}
+  else if(fps>58){if(++upOK>=4&&scale<1){scale=Math.min(1,scale+0.1);upOK=0;}}else upOK=0;
+  fpsAcc=0;fpsN=0;}
  const W=Math.max(1,cv.clientWidth*DPR|0),H=Math.max(1,cv.clientHeight*DPR|0);if(cv.width!=W||cv.height!=H){cv.width=W;cv.height=H;}
  const rw=Math.max(1,W*scale|0),rh=Math.max(1,H*scale|0);
  // ruch klawiszami
@@ -641,11 +643,11 @@ function loop(now){
 function drawFinal(useF,W,H,rw,rh,vp,B){
  if(useF){ // tonemapping z HDR (z przeskalowaniem do pełnej rozdzielczości)
   gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,fTex);
-  gl.generateMipmap(gl.TEXTURE_2D);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_NEAREST);
+  gl.generateMipmap(gl.TEXTURE_2D);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);
   // ekspozycja: 1 piksel, wygładzana w czasie
   const nx=1-exI;gl.bindFramebuffer(gl.FRAMEBUFFER,exF[nx]);gl.viewport(0,0,1,1);gl.useProgram(pExp);gl.bindVertexArray(vaoQ);
   gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,exT[exI]);gl.uniform1i(pExp.u.prev,1);gl.uniform1i(pExp.u.src,0);
-  gl.uniform1f(pExp.u.L,Math.max(0,Math.log2(Math.max(rw,rh))-6));gl.uniform1f(pExp.u.k,exFirst?1:1-Math.exp(-lastDt*4));
+  gl.uniform1f(pExp.u.L,Math.max(0,Math.log2(Math.max(rw,rh)/64)));gl.uniform1f(pExp.u.k,exFirst?1:1-Math.exp(-lastDt*2.5));
   gl.drawArrays(gl.TRIANGLES,0,3);exI=nx;exFirst=false;
   gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.viewport(0,0,W,H);gl.useProgram(pTone);gl.bindVertexArray(vaoQ);
   gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,exT[exI]);gl.uniform1i(pTone.u.ex,1);gl.activeTexture(gl.TEXTURE0);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);

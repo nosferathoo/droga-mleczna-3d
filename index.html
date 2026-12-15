@@ -25,7 +25,8 @@ uniform vec2 pj;   // przesunięcie podpikselowe (antyaliasing przy uśrednianiu
 out vec4 o;
 const float HALF = 0.6;     // pole ramion obejmuje [-0.6,0.6]^2
 const float YB = 0.18;      // obszar liczenia |y|<YB
-const float KPC = 0.0327;   // 1 kpc w jednostkach sceny (promień dysku ~0.5 = ~15 kpc)
+const float KPC = 0.0327;
+const float KSH = 0.55;   // ścięcie spiralne szumu   // 1 kpc w jednostkach sceny (promień dysku ~0.5 = ~15 kpc)
 const vec2  BARD = vec2(0.7418, -0.6706);   // oś poprzeczki w płaszczyźnie (x,z)
 float pxa;
 
@@ -51,18 +52,77 @@ float wG(float y0, float y1, float c, float h, float dt){
   float y = 0.5 * (y0 + y1) - c; return exp(-y * y / (h * h)) / (1.7725 * h) * dt; }
 float hash(vec2 p){ p = fract(p * vec2(443.897, 441.423)); p += dot(p, p.yx + 19.19); return fract((p.x + p.y) * p.x); }
 
-// szum 3D: trójliniowo interpolowana losowa krata, oktawy obracane
-float n3(vec3 p){ return textureLod(nz, p, 0.0).r; }
-float fbm3(vec3 p, int oct){
-  float s = 0.0, a = 0.5, n = 0.0;
-  for (int i = 0; i < 8; i++) {
+// ===== szum 3D =====
+// gładki szum wartości: losowa krata 64^3, interpolacja Hermite'a (jedno pobranie z tekstury)
+float vn(vec3 p){ vec3 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+  return textureLod(nz, (i + f + 0.5) / 64.0, 0.0).r; }
+const mat3 MR = mat3(0.00, 0.80, 0.60, -0.80, 0.36, -0.48, -0.60, -0.48, 0.64);   // obrót między oktawami
+// fbm z płynnym LOD: oktawa mniejsza niż kilka pikseli zanika do średniej (brak migotania i „ciapek”)
+float fbmL(vec3 p, float f0, float fp, int oct){
+  float s = 0.0, a = 0.5, n = 0.0, f = f0; p *= f0;
+  for (int i = 0; i < 10; i++) {
     if (i >= oct) break;
-    s += a * n3(p); n += a;
-    p = vec3(0.80 * p.x - 0.60 * p.z, p.y, 0.60 * p.x + 0.80 * p.z) * 2.03 + vec3(0.37, 0.11, 0.71);
-    p.xy = vec2(0.6 * p.x + 0.8 * p.y, -0.8 * p.x + 0.6 * p.y);
-    a *= 0.5;
+    float vis = smoothstep(2.5, 7.0, 1.0 / (f * fp));
+    s += a * (vis > 0.0 ? mix(0.5, vn(p), vis) : 0.5); n += a;
+    p = MR * p * 2.03 + vec3(1.7, 9.2, 3.3); f *= 2.03; a *= 0.5;
   }
   return s / n;
+}
+float ridgedL(vec3 p, float f0, float fp, int oct){
+  float s = 0.0, a = 0.5, n = 0.0, f = f0; p *= f0;
+  for (int i = 0; i < 10; i++) {
+    if (i >= oct) break;
+    float vis = smoothstep(2.5, 7.0, 1.0 / (f * fp));
+    float v = 0.0;
+    if (vis > 0.0) { v = 1.0 - abs(2.0 * vn(p) - 1.0); v *= v; }
+    s += a * mix(0.4, v, vis); n += a;
+    p = MR * p * 2.03 + vec3(3.1, 7.7, 5.9); f *= 2.03; a *= 0.5;
+  }
+  return s / n;
+}
+// kaskada multiplikatywna: detal fraktalny poniżej skali struktur, oktawy dochodzą przy zbliżaniu
+// ridge = 1 -> włókna (pył), 0 -> miękkie kłęby (światło)
+float cascadeL(vec3 p, float fp, float f0, float amp, float seed, float ridge){
+  float m = 1.0, f = f0; vec3 q = p * f0 + seed;
+  for (int i = 0; i < 8; i++) {
+    float vis = smoothstep(4.0, 12.0, 1.0 / (f * fp));
+    if (vis <= 0.0) break;
+    float n = vn(q), rd = 1.0 - abs(2.0 * n - 1.0);
+    m *= 1.0 + amp * vis * mix(2.0 * n - 1.0, 2.2 * rd * rd - 0.9, ridge);
+    q = MR * q * 2.0 + 13.7; f *= 2.0;
+  }
+  return m;
+}
+float h12(vec2 p){ vec3 p3 = fract(vec3(p.xyx) * 0.1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }
+vec2  h22(vec2 p){ vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973)); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.xx + p3.yz) * p3.zy); }
+// zwarte obiekty w 3D (mgławice HII, gromady): w komórkach siatki losowy punkt na losowej wysokości.
+// Jasność z dokładnej odległości promienia od punktu (rzut kuli gaussowskiej); każdy obiekt liczony tylko w tym odcinku,
+// w którym leży. Gdy komórki są mniejsze niż kilka pikseli, płynnie zastępuje je średnia jasność warstwy.
+vec3 RO, RD;
+float dots3(vec2 pxz, float sc, float prob, float szW, float szPx, float yc0, float yh, float seed,
+            float tp, float tn, float fpe, float wv, out float best){
+  best = 0.0;
+  float avg = prob * sc * sc * 3.14159 * 1.053 * szW * szW * wv;
+  float vis = smoothstep(2.0, 5.0, 1.0 / (sc * fpe)) * smoothstep(2.5, 1.0, (tn - tp) * length(RD.xz) * sc);
+  if (vis <= 0.0) return avg;
+  vec2 id = floor(pxz * sc);
+  float sum = 0.0;
+  for (int j = -1; j <= 1; j++)
+  for (int i = -1; i <= 1; i++) {
+    vec2 c = id + vec2(i, j);
+    float h2 = h12(c * 1.37 + seed * 3.1);
+    if (h2 > prob) continue;
+    vec2 o = (c + 0.15 + 0.7 * h22(c + seed)) / sc;
+    vec3 S = vec3(o.x, yc0 + yh * (2.0 * h12(c * 2.71 + seed) - 1.0), o.y);
+    vec3 v = S - RO; float tS = dot(v, RD);
+    if (tS < tp || tS >= tn) continue;
+    float d2 = max(dot(v, v) - tS * tS, 0.0);
+    float sw = szW * (0.6 + 0.8 * fract(h2 * 91.7));
+    float sz = max(sw, szPx * pxa * tS);
+    float e = exp(-d2 / (sz * sz)) * (sw * sw) / (sz * sz);   // strumień zachowany, gdy obiekt mniejszy niż piksel
+    sum += e; best = max(best, e);
+  }
+  return mix(avg, sum, vis);
 }
 float stretch(float v, float k){ return clamp((v - 0.5) * k + 0.5, 0.0, 1.0); }
 
@@ -83,6 +143,7 @@ void main(){
   vec2 uv = (2.0 * (gl_FragCoord.xy + pj) - res) / res.y;
   vec3 rd = normalize(cf + (uv.x * fy) * cr + (uv.y * fy) * cu);
   vec3 ro = cp;
+  RO = ro; RD = rd;
   pxa = 2.0 * fy / res.y;
   float t0 = 0.0, t1 = 1e9;
   if (abs(rd.y) > 1e-6) {
@@ -96,7 +157,7 @@ void main(){
   else { float s = sqrt(D); t0 = max(t0, (-B - s) / A); t1 = min(t1, (-B + s) / A); }
   vec3 col = vec3(0.0);
   if (t1 > t0) {
-    const int N = 170;
+    const int N = 140;
     float a = max(t0, 0.0004), b = max(t1, a * 1.001);
     float la = log(a), lb = log(b);
     float jit = hash(gl_FragCoord.xy + fract(time) * 17.0);
@@ -119,9 +180,8 @@ void main(){
       float bd = bulgeD(pm);
       if (bd > 1e-4) {
         float fpb = max(0.5 * (tp + tn) * pxa, 1e-7);
-        int ob = clamp(1 + int(floor(log2(1.0 / (fpb * 2.0 * 90.0)))), 2, 7);
-        float nb = fbm3(vec3(pm.x, pm.y * 1.3, pm.z) * 90.0 / 64.0 + 3.7, ob);
-        float grain = mix(0.55, 1.45, stretch(nb, 2.2));             // ziarnistość gęstego pola gwiazd
+        float nb = fbmL(vec3(pm.x, pm.y * 1.3, pm.z) + 3.7, 60.0, fpb, 6);
+        float grain = (0.75 + 0.5 * nb) * cascadeL(pm, fpb, 300.0, 0.14, 2.0, 0.0);   // ziarnistość gęstego pola gwiazd
         // kolor: białożółte jądro, pomarańczowe obrzeża (stare, bogate w metale gwiazdy)
         float rr = length(pm / vec3(1.0, 0.8, 1.0));
         vec3 cB = mix(vec3(1.00, 0.90, 0.74), vec3(1.00, 0.66, 0.38), smoothstep(0.01, 0.09, rr));
@@ -136,43 +196,60 @@ void main(){
       float wTk  = wG(y0, y1, yw, hThickD(r), dt);
       float wYg  = wG(y0, y1, ywg, hy, dt);
       float wD   = wG(y0, y1, ywg, hd, dt);
-      if (r < 0.58 && (wOld + wTk + wYg + wD) > 1e-5) {
+      if (r < 0.58 && (wOld + wTk + wYg + wD) > 2e-5) {
         vec2 q2 = vec2(ps.x, -ps.z);
-        float lodF = clamp(log2(fp / sqrt(max(abs(rd.y), 0.05)) * 1024.0 / (2.0 * HALF)), 0.0, 6.0);
+        // rozmycie dla skośnego rzutu na płaszczyznę ma sens tylko, gdy kamera jest nad/pod dyskiem
+        float fpe = fp * mix(1.0, 1.0 / sqrt(max(abs(rd.y), 0.05)), smoothstep(0.5, 3.0, abs(ro.y) / ho));
+        float lodF = clamp(log2(fpe * 1024.0 / (2.0 * HALF)), 0.0, 6.0);
         vec4 f = textureLod(fld, q2 / (2.0 * HALF) + 0.5, lodF);
         float glow = f.r * 4.0, band = f.g, lane = f.b * 2.0, pk = f.a * 2.0;
-        // szum 3D: liczba oktaw rośnie, gdy podchodzimy bliżej
-        float k0 = 55.0;
-        int oct = clamp(1 + int(floor(log2(1.0 / (fp * 2.0 * k0)))), 2, 8);
-        vec3 P = vec3(ps.x, ps.y * 1.8, ps.z) * k0 / 64.0;
-        float nA = fbm3(P, oct);
-        float nB = fbm3(P * 2.7 + 5.1, clamp(oct - 1, 2, 7));
-        float nR = 1.0 - abs(2.0 * fbm3(P * 1.9 + 9.3, clamp(oct, 2, 8)) - 1.0);   // grzbiety: włókna pyłu
-        float cA = stretch(nA, 2.6), cB = stretch(nB, 2.8);
-        // stare gwiazdy (gładko, dysk cienki + gruby), młode gwiazdy w ramionach (grudkowato), obszary HII
+        // współrzędne ścięte wzdłuż spirali (obrót zależny od ln r): izotropowe kłęby wydłużają się wzdłuż ramion,
+        // jak struktury rozciągane rotacją różnicową; obrót jest ciągły, więc nie ma szwów
+        float sa = KSH * log(max(r, 0.05) / 0.27);
+        vec2 sxz = mat2(cos(sa), sin(sa), -sin(sa), cos(sa)) * ps.xz;
+        vec3 Q = vec3(sxz.x, ps.y * 1.15, sxz.y);
+        float mott = fbmL(Q + 1.3, 42.0, fpe, 6);                 // miękkie kłęby
+        float fine = fbmL(Q + 4.1, 190.0, fpe, 6);                // ziarnista faktura
+        float cL = cascadeL(Q, fpe, 300.0, 0.16, 5.0, 0.0);
         // stary dysk: ciepły w środku, coraz bardziej neutralny na zewnątrz
         vec3 cDisk = mix(vec3(1.00, 0.82, 0.62), vec3(1.00, 0.93, 0.84), smoothstep(0.08, 0.20, r));
         cDisk = mix(cDisk, vec3(0.92, 0.93, 1.00), smoothstep(0.24, 0.44, r));
         float ft = fThick(r);
-        em += cDisk * glow * (0.30 + 0.6 * cA) * ((1.0 - ft) * wOld + ft * wTk);
-        // młode gwiazdy: niebieskie, grudkowate, z jasnymi gromadami otwartymi
-        float kn = fbm3(P * 6.1 + 2.3, clamp(oct - 2, 2, 6));
-        float clus = pow(smoothstep(0.62, 0.95, stretch(kn, 2.8)), 3.0) * smoothstep(0.35, 0.7, cA);
-        vec3 cY = vec3(0.56, 0.74, 1.30);
-        em += cY * band * (2.2 * smoothstep(0.25, 0.75, cA) + 9.0 * clus) * wYg;
-        // obszary HII: zwarte, jaskrawe węzły z czerwono-różową otoczką (Hα), przy wewnętrznym brzegu ramion
-        float hh = fbm3(P * 4.3 + 7.7, clamp(oct - 1, 2, 7));
-        float hs = stretch(hh, 3.0);
-        float core = pow(smoothstep(0.65, 0.97, hs), 3.0), halo = smoothstep(0.45, 0.85, hs);
-        float hii = band * min(pk, 1.5) * (0.4 + 0.6 * smoothstep(0.3, 0.8, cB));
-        em += (vec3(1.70, 0.42, 0.62) * (0.35 * halo + 6.0 * core) + vec3(0.9, 0.9, 1.2) * 4.0 * core * core) * hii * wG(y0, y1, ywg, hy * 0.6, dt);
-        // pył: pasma przy wewnętrznych brzegach ramion + rozproszony w ramionach, porwany w 3D na włókna
-        float fil = mix(0.25, 1.9, smoothstep(0.45, 0.9, nR)) * mix(0.4, 1.3, cA);
+        em += cDisk * glow * (0.30 + 0.60 * mott + 0.22 * fine) * cL * ((1.0 - ft) * wOld + ft * wTk);
+        // młode gwiazdy: kłęby gromad w pasmach (dwie skale, jak w wersji 2D)
+        float c1 = 0.5, c2 = 0.5;
+        bool young = band > 0.004 && wYg > 1e-5;
+        if (young || lane > 0.01) { c1 = fbmL(Q + 2.0, 62.0, fpe, 6); c2 = fbmL(Q + 9.0, 230.0, fpe, 6); }
+        float clump = smoothstep(0.40, 0.66, 0.5 * c1 + 0.5 * c2);
+        vec3 cY = mix(vec3(0.85, 0.88, 1.08), vec3(0.52, 0.72, 1.32), smoothstep(0.40, 0.62, fbmL(Q + 40.0, 34.0, fpe, 4)));
+        cY = mix(cY, vec3(0.95, 0.82, 0.80), smoothstep(0.085, 0.065, r));
+        if (young) {
+        em += cY * band * (0.45 + 2.2 * clump) * cL * wYg;
+        // zwarte obiekty: mgławice HII, czerwone węzły Hα, niebieskie gromady otwarte (prawdziwe punkty w 3D)
+        vec3 pc = abs(rd.y) > 0.03 ? ro + rd * clamp((ywg - ro.y) / rd.y, tp, tn) : ps;
+        vec2 ph = pc.xz + (vec2(c1, c2) - 0.5) * 0.012;
+        float hb, kb, gb;
+        float wvH = wG(y0, y1, ywg, hy * 0.6, dt);
+        float hd1 = dots3(ph, 50.0, 0.12 + 0.45 * min(pk, 1.5), 0.0050, 1.5, ywg, hy * 0.5, 41.0, tp, tn, fpe, wvH, hb);
+        float hsel = smoothstep(0.30, 0.56, c2 * 0.6 + c1 * 0.4) * smoothstep(0.05, 0.40, band) * smoothstep(0.05, 0.10, r);
+        em += (vec3(1.25, 0.40, 0.66) * 2.6 * hd1 + vec3(1.6, 1.0, 1.25) * 3.0 * hd1 * hb * c2) * hsel;
+        float kd = dots3(ph, 120.0, 0.24, 0.0011, 1.2, ywg, hy * 0.5, 3.0, tp, tn, fpe, wvH, kb);
+        em += vec3(1.0, 0.14, 0.32) * 2.2 * kd * band * (0.5 + min(pk, 1.0));
+        float gd = dots3(pc.xz, 170.0, 0.10 + 0.5 * clump, 0.00030, 1.0, ywg, hy * 0.6, 17.0, tp, tn, fpe, wvH, gb);
+        em += vec3(0.70, 0.85, 1.30) * 8.0 * gd * band;
+        }
+        // pył: nić środkiem pasma (pole ramion) + włókna 3D, porwane kaskadą grzbietową
+        float fil = 0.5, dc = 1.0;
+        // pył: obłoki spłaszczone (szum ściśnięty w pionie), warstwa faluje i zmienia grubość -> poszarpane krawędzie pasma
+        vec3 Qd = vec3(Q.x, ps.y * 4.0, Q.z);
+        float dw = fbmL(Qd + 11.0, 30.0, fpe, 4);
+        wD = wG(y0, y1, ywg + (dw - 0.5) * 3.0 * hd, hd * (0.6 + 0.9 * mott), dt);
+        if (wD > 1e-5) { fil = smoothstep(0.30, 0.75, ridgedL(Qd + 7.0, 105.0, fpe, 6)); dc = cascadeL(Qd, fpe, 300.0, 0.45, 1.0, 0.35); }
         // pasma pyłu na przednich krawędziach poprzeczki (jak w galaktykach z poprzeczką)
         vec2 bb = barXY(ps.xz);
         float off = sign(bb.x) * (0.014 + 0.9 * bb.x * bb.x);
         float bl = exp(-pow((bb.y - off) / 0.0055, 2.0)) * smoothstep(0.015, 0.035, abs(bb.x)) * smoothstep(0.16, 0.10, abs(bb.x));
-        tau = (lane * 2.6 + band * 0.35 + glow * 0.045 + 0.10 * smoothstep(0.50, 0.15, r) + bl * 3.0) * fil * wD;
+        tau = (lane * 2.4 * (0.45 + smoothstep(0.34, 0.64, c2)) + band * 0.9 * fil + glow * 0.04 + 0.10 * smoothstep(0.50, 0.15, r) + bl * 3.0 * (0.4 + fine)) * dc * wD;
       }
       vec3 tr = exp(-tau * vec3(1.0, 1.22, 1.5));
       em *= smoothstep(0.004, 0.05, 0.5 * (tp + tn));   // bliskie gwiazdy widać jako punkty, nie jako mgłę
@@ -402,6 +479,53 @@ void main(){
   if (vb < 0.004) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
 }
 </script>
+<script id="locVS" type="x-shader">#version 300 es
+precision highp float;
+// Lokalne pole gwiazd wokół kamery: siatka 3D zakotwiczona w przestrzeni (gwiazdy się nie przesuwają),
+// w każdej komórce co najwyżej jedna gwiazda, z prawdopodobieństwem wg gęstości modelu (dysk, ramiona, zgrubienie).
+uniform mat4 vp; uniform vec3 cp; uniform float pxs, cs, wt; uniform int G; uniform uint seed; uniform sampler2D fld;
+out vec3 vc; out float vb;
+const float KPC = 0.0327; const vec2 BARD = vec2(0.7418, -0.6706);
+uint hh(uint x){ x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x; }
+float u01(inout uint s){ s = hh(s); return float(s >> 8) / 16777216.0; }
+void main(){
+  int id = gl_VertexID;
+  ivec3 c = ivec3(floor(cp / cs)) + ivec3(id % G, (id / G) % G, id / (G * G)) - G / 2;
+  uint s = hh(uint(c.x) * 73856093u ^ hh(uint(c.y) * 19349663u ^ hh(uint(c.z) * 83492791u ^ seed)));
+  vec3 p = (vec3(c) + vec3(u01(s), u01(s), u01(s))) * cs;
+  gl_Position = vec4(2.0, 2.0, 2.0, 1.0); vb = 0.0; vc = vec3(0.0);
+  float r = length(p.xz), Rk = r / KPC;
+  if (r > 0.6) return;
+  vec4 f = textureLod(fld, vec2(p.x, -p.z) / 1.2 + 0.5, 0.0);
+  float glow = f.r * 4.0, band = f.g;
+  float u = max(Rk - 10.7, 0.0) / 9.3, cth = r > 0.0 ? p.x / r : 1.0;
+  float yw = KPC * 0.36 * u * u * cth;
+  float hO = KPC * 0.34 * exp(max(Rk - 8.0, 0.0) / 14.0), hT = KPC * exp(max(Rk - 8.0, 0.0) / 7.7);
+  float hY = KPC * min(0.09 * exp(max(Rk - 8.0, 0.0) / 3.5), 0.6);
+  float y = p.y - yw, yg = p.y - 2.7 * yw;
+  float dOld = glow * (0.88 * exp(-y * y / (hO * hO)) / hO + 0.12 * exp(-y * y / (hT * hT)) / hT);
+  float dYg  = 1.6 * band * exp(-yg * yg / (hY * hY)) / hY;
+  vec2 b = vec2(dot(p.xz, BARD), dot(p.xz, vec2(-BARD.y, BARD.x)));
+  float dB = 9000.0 * exp(-(b.x * b.x / 0.0036 + b.y * b.y / 0.0011 + p.y * p.y / 0.0003));
+  float dens = dOld + dYg + dB;
+  float pr = 0.6 * (1.0 - exp(-dens / 60.0));   // każdy poziom tak samo rzadki (pole samopodobne)
+  if (u01(s) > pr) return;
+  float d = max(length(p - cp), 1e-6);
+  float lum = pow(u01(s), 6.0) * 6.0 + 0.08;
+  float I = lum * 80.0 * cs * cs / (d * d) * wt;   // grubsze poziomy = rzadsze, jaśniejsze gwiazdy
+  I *= smoothstep(0.5 * float(G) * cs, 0.3 * float(G) * cs, d);       // bez widocznych brzegów siatki
+  I *= smoothstep(0.00005, 0.0003, d);
+  float sc = clamp(sqrt(I) * 2.2, 0.0, 1.0);
+  vec4 q = vp * vec4(p, 1.0);
+  if (I < 0.008 || q.w <= 0.0) return;
+  gl_Position = q; gl_PointSize = (0.9 + 3.2 * sc) * pxs; vb = min(I, 4.0);
+  // barwa: młode (niebieskie i białe) albo stare (żółte, pomarańczowe, czerwone karły)
+  float t = u01(s);
+  vec3 cool = t < 0.6 ? vec3(0.70, 0.82, 1.0) : vec3(1.0, 0.98, 0.96);
+  vec3 warm = t < 0.35 ? vec3(1.0, 0.92, 0.80) : (t < 0.8 ? vec3(1.0, 0.82, 0.62) : vec3(1.0, 0.66, 0.50));
+  vc = u01(s) < dYg / dens ? cool : warm;
+}
+</script>
 <script id="starFS" type="x-shader">#version 300 es
 precision highp float;
 in vec3 vc; in float vb; out vec4 o;
@@ -422,7 +546,7 @@ function prog(vs,fs){const p=gl.createProgram();gl.attachShader(p,sh(gl.VERTEX_S
  if(!gl.getProgramParameter(p,gl.LINK_STATUS))fail('Błąd linkowania: '+gl.getProgramInfoLog(p));
  const u={};const n=gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS);for(let i=0;i<n;i++){const k=gl.getActiveUniform(p,i).name;u[k]=gl.getUniformLocation(p,k);}p.u=u;return p;}
 const $=id=>document.getElementById(id).textContent;
-const pVol=prog(VS,$('volFS')),pTone=prog(VS,$('toneFS')),pStar=prog($('starVS'),$('starFS')),pExp=prog(VS,$('expFS')),pBake=prog(VS,$('bakeFS')),pAcc=prog(VS,$('accFS'));
+const pVol=prog(VS,$('volFS')),pTone=prog(VS,$('toneFS')),pStar=prog($('starVS'),$('starFS')),pExp=prog(VS,$('expFS')),pBake=prog(VS,$('bakeFS')),pAcc=prog(VS,$('accFS')),pLoc=prog($('locVS'),$('starFS'));const vaoE=gl.createVertexArray();
 // pełnoekranowy trójkąt
 const vaoQ=gl.createVertexArray();gl.bindVertexArray(vaoQ);
 const qb=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,qb);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
@@ -497,7 +621,7 @@ const exT=[0,1].map(()=>{const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D
  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);return t;});
 const exF=exT.map(t=>{const f=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,f);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,t,0);return f;});
 gl.bindFramebuffer(gl.FRAMEBUFFER,null);let exI=0,exFirst=true;
-const acT=[null,null],acF=[null,null];let acI=0,acN=0,acKey='',frameNo=0;
+const acT=[null,null],acF=[null,null];let acI=0,acN=0,acKey='',camKey0='',frameNo=0;
 function mkHDR(t,W,H){gl.bindTexture(gl.TEXTURE_2D,t);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA16F,W,H,0,gl.RGBA,gl.HALF_FLOAT,null);
  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);}
@@ -551,18 +675,20 @@ function persp(fy,asp,n,f){return [1/(fy*asp),0,0,0, 0,1/fy,0,0, 0,0,(f+n)/(n-f)
 function mul(a,b){const o=new Array(16).fill(0);for(let i=0;i<4;i++)for(let j=0;j<4;j++)for(let k=0;k<4;k++)o[j*4+i]+=a[k*4+i]*b[j*4+k];return o;}
 
 const DPR=Math.min(devicePixelRatio||1,1.5);
-let upOK=0,lastDt=0.016,t0=performance.now(),last=t0,expo=1,scale=1,fpsAcc=0,fpsN=0;
+let stillN=0,prevMoving=true,msMove=30,upOK=0,lastDt=0.016,t0=performance.now(),last=t0,expo=1,scale=1,fpsAcc=0,fpsN=0;
 function loop(now){
  if(gl.isContextLost())return;
- const dt=Math.min(Math.max((now-last)/1000,0),0.1);last=now;lastDt=dt;
- // adaptacja rozdzielczości do wydajności
- // adaptacja rozdzielczości: tylko przy wyraźnym spadku/zapasie i z przerwą, żeby nie „pływała”
- fpsAcc+=dt;fpsN++;if(fpsN>=45){const fps=fpsN/fpsAcc;
-  if(fps<12&&scale>0.7){scale=Math.max(0.7,scale-0.1);upOK=0;}
-  else if(fps>30){if(++upOK>=2&&scale<1){scale=Math.min(1,scale+0.1);upOK=0;}}else upOK=0;
-  fpsAcc=0;fpsN=0;}
+ const raw=Math.max(now-last,0);const dt=Math.min(raw/1000,0.1);last=now;lastDt=dt;
+ // renderowanie progresywne: w ruchu niższa rozdzielczość (dobierana do ~20 kl./s),
+ // po zatrzymaniu kamery pełna rozdzielczość, doczyszczana uśrednianiem klatek
+ const moving=stillN<3;
+ if(moving&&prevMoving&&raw>0&&raw<2000){msMove=msMove*0.9+raw*0.1;
+  fpsAcc++;if(fpsAcc>=4){fpsAcc=0;scale=Math.min(1,Math.max(0.3,scale*Math.min(1.15,Math.max(0.6,Math.sqrt(45/msMove)))));msMove=45;}}
+ prevMoving=moving;
+ // w spoczynku: pełna rozdzielczość, ale klatka nie dłuższa niż ~0,4 s (bezpiecznie dla sterowników)
+ const sc=moving?scale:Math.min(1,scale*Math.sqrt(400/Math.max(msMove,1)));
  const W=Math.max(1,cv.clientWidth*DPR|0),H=Math.max(1,cv.clientHeight*DPR|0);if(cv.width!=W||cv.height!=H){cv.width=W;cv.height=H;}
- const rw=Math.max(1,W*scale|0),rh=Math.max(1,H*scale|0);
+ const rw=Math.max(1,W*sc|0),rh=Math.max(1,H*sc|0);
  // ruch klawiszami
  const boost=1+3*key(16);const sp=Math.max(cam.dist,0.003)*0.8*boost*dt;
  let mv=[key(68)-key(65),key(69)+key(32)-key(81),key(87)-key(83)];
@@ -577,7 +703,7 @@ function loop(now){
  gl.useProgram(pVol);gl.bindVertexArray(vaoQ);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,fldTex);
  gl.uniform1i(pVol.u.fld,0);gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_3D,nzTex);gl.uniform1i(pVol.u.nz,1);gl.activeTexture(gl.TEXTURE0);gl.uniform2f(pVol.u.res,useF?rw:W,useF?rh:H);gl.uniform3fv(pVol.u.cp,B.p);gl.uniform3fv(pVol.u.cf,B.f);gl.uniform3fv(pVol.u.cr,B.r);gl.uniform3fv(pVol.u.cu,B.u);
  gl.uniform1f(pVol.u.fy,fy);gl.uniform1f(pVol.u.time,(now-t0)/1000);gl.uniform1f(pVol.u.tm,useF?0:1);gl.uniform1f(pVol.u.BULGE_GAIN,window.BG||1.0);
- const ck=[...B.p,...B.f,rw,rh].map(v=>v.toFixed(6)).join();if(ck!==acKey){acKey=ck;acN=0;}
+ const ck0=[...B.p,...B.f].map(v=>v.toFixed(6)).join(),ck=ck0+rw+'x'+rh;if(ck0!==camKey0){camKey0=ck0;stillN=0;}else stillN++;if(ck!==acKey){acKey=ck;acN=0;}
  frameNo++;const hal=(i,b)=>{let f=1,r=0;while(i>0){f/=b;r+=f*(i%b);i=Math.floor(i/b);}return r;};
  gl.uniform2f(pVol.u.pj,acN?hal(frameNo,2)-0.5:0,acN?hal(frameNo,3)-0.5:0);
  gl.drawArrays(gl.TRIANGLES,0,3);
@@ -585,7 +711,7 @@ function loop(now){
  const view=[B.r[0],B.u[0],-B.f[0],0, B.r[1],B.u[1],-B.f[1],0, B.r[2],B.u[2],-B.f[2],0,
   -(B.r[0]*B.p[0]+B.r[1]*B.p[1]+B.r[2]*B.p[2]),-(B.u[0]*B.p[0]+B.u[1]*B.p[1]+B.u[2]*B.p[2]),(B.f[0]*B.p[0]+B.f[1]*B.p[1]+B.f[2]*B.p[2]),1];
  const vp=mul(persp(fy,W/H,Math.max(cam.dist*0.01,1e-5),100),view);
- window._dbg={W,H,rw,rh,scale,useF};
+ window._dbg={W,H,rw,rh,scale,sc,msMove,useF};
  drawFinal(useF,W,H,rw,rh,vp,B);
  requestAnimationFrame(loop);}
 function drawFinal(useF,W,H,rw,rh,vp,B){
@@ -610,6 +736,13 @@ function drawFinal(useF,W,H,rw,rh,vp,B){
  gl.uniformMatrix4fv(pStar.u.vp,false,vp);gl.uniform3fv(pStar.u.cp,B.p);gl.uniform1f(pStar.u.pxs,DPR);
  gl.uniform1f(pStar.u.far,1);gl.bindVertexArray(vaoB);gl.drawArrays(gl.POINTS,0,nB);
  gl.uniform1f(pStar.u.far,0);gl.bindVertexArray(vaoS);gl.drawArrays(gl.POINTS,0,nS);
+ // lokalne pole gwiazd: 4 poziomy siatki (co 2x), płynne przejścia przy zbliżaniu
+ const lf=Math.min(1,Math.max(0,(0.3-cam.dist)/0.2));
+ if(lf>0){gl.useProgram(pLoc);gl.bindVertexArray(vaoE);gl.uniformMatrix4fv(pLoc.u.vp,false,vp);gl.uniform3fv(pLoc.u.cp,B.p);gl.uniform1f(pLoc.u.pxs,DPR);
+  gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,fldTex);gl.uniform1i(pLoc.u.fld,0);
+  const G=40;gl.uniform1i(pLoc.u.G,G);const L=Math.log2(3.9*Math.max(cam.dist,0.02)/G),fl=Math.floor(L),fr=L-fl;   // najdrobniejsza siatka sięga ~1,5x odległości kamery
+  for(let k=0;k<4;k++){const w=(k==0?1-fr:k==3?fr:1)*lf;if(w<=0)continue;
+   gl.uniform1f(pLoc.u.cs,Math.pow(2,fl+k));gl.uniform1f(pLoc.u.wt,w);gl.uniform1ui(pLoc.u.seed,1013+fl+k);gl.drawArrays(gl.POINTS,0,G*G*G);}}
  gl.disable(gl.BLEND);}
 cv.focus();
 </script></body></html>

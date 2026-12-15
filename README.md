@@ -13,6 +13,8 @@ Przebieg ramion spiralnych opisany parametrycznie (węzły co 30° po kącie) we
 - zgrubienie centralne typu boxy/peanut („orzeszek”, kształt X) wzdłuż poprzeczki: płaty do ~0,65 kpc nad płaszczyzną (Ciambur i in. 2017), długa poprzeczka cienka ~0,2 kpc (Wegg i in. 2015),
 - zewnętrzny warp dysku od ~10,7 kpc, silniejszy dla gazu i pyłu (Gaia EDR3), ~150 gromad kulistych w halo (gęstość ~ r^-3,5).
 
+Detal: gładki szum 3D z płynnym poziomem szczegółu (oktawy dochodzą przy zbliżaniu), lekko ścięty wzdłuż spirali; mgławice HII i gromady jako prawdziwe obiekty w przestrzeni; lokalne pole gwiazd generowane na GPU wokół kamery. Obraz jest renderowany progresywnie: w ruchu w niższej rozdzielczości, po zatrzymaniu w pełnej i doczyszczany uśrednianiem klatek.
+
 Uwaga: na mapie Budassiego poprzeczka leży ok. 41° od linii Słońce–centrum (nowsze pomiary: 27–33°); układu nie obracano.
 
 Wersja 2D: https://nosferathoo.github.io/droga-mleczna/

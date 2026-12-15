@@ -8,39 +8,216 @@
 #pad button:active{background:#ffffff33}
 @media (pointer:coarse){#pad{display:grid}#hud{font-size:10px;right:200px}}</style></head>
 <body><canvas id="c" tabindex="0"></canvas>
-<div id="hud">Przeciągnij = obrót · kółko = bliżej/dalej · prawy przycisk = przesuwanie<br>WSAD = lot · Q/E = dół/góra · Shift = szybciej · 1 = widok ogólny · 2 = okolice Słońca · R = reset<br>Na podstawie ilustracji: Pablo Carlos Budassi, CC BY 4.0 (zmienione)</div>
+<div id="hud">Przeciągnij = obrót · kółko = bliżej/dalej · prawy przycisk = przesuwanie<br>WSAD = lot · Q/E = dół/góra · Shift = szybciej · 1 = widok ogólny · 2 = okolice Słońca · R = reset<br>Model proceduralny; układ ramion wzorowany na ilustracji Pablo Carlosa Budassiego (CC BY 4.0)</div>
 <div id="msg">Ładowanie…</div>
 <div id="pad"><button data-k="81">↓</button><button data-k="87">▲</button><button data-k="69">↑</button><button data-k="65">◀</button><button data-k="83">▼</button><button data-k="68">▶</button></div>
 <script id="volFS" type="x-shader">#version 300 es
 precision highp float;
-uniform sampler2D map;
+precision highp sampler3D;
+// W pełni proceduralny model wolumetryczny Drogi Mlecznej.
+// fld: pole ramion spiralnych liczone przy starcie (z parametrycznego opisu ramion), nz: szum 3D (losowa krata 64^3)
+uniform sampler2D fld;
+uniform sampler3D nz;
 uniform vec2 res;
 uniform vec3 cp, cf, cr, cu;
-uniform float fy, time, tm;
-uniform sampler2D bmap;
+uniform float fy, time, tm, BULGE_GAIN;
+out vec4 o;
+const float HALF = 0.6;     // pole ramion obejmuje [-0.6,0.6]^2
+const float YB = 0.18;      // obszar liczenia |y|<YB
+const float KPC = 0.0327;   // 1 kpc w jednostkach sceny (promień dysku ~0.5 = ~15 kpc)
+const vec2  BARD = vec2(0.7418, -0.6706);   // oś poprzeczki w płaszczyźnie (x,z)
 float pxa;
-#define iChannel1 bmap
-// ===== funkcje z wersji 2D (detal proceduralny) =====
-// ===================== IMAGE =====================
-// Droga Mleczna – widok "face-on" (z bieguna galaktyki)
-// iChannel0 = Buffer A (kamera), iChannel1 = Buffer B (mapa galaktyki)
-//
-// Na podstawie ilustracji Drogi Mlecznej: Pablo Carlos Budassi, CC BY 4.0
-// https://commons.wikimedia.org/wiki/File:Milky_Way_and_close_satellites_top_view_ENG.png
-// (zmiany: odczytana, skompresowana mapa + detal proceduralny)
-//
-// Sterowanie: W/S/A/D – przesuwanie, Q – przybliż, E – oddal,
-//             Shift – szybciej, R – reset
 
-#define PI 3.14159265
+// ===== model struktury =====
+// Bland-Hawthorn & Gerhard 2016 (dysk cienki/gruby), Wegg+2015, Ciambur+2017 (bar, B/P „orzeszek”),
+// Gaia EDR3 (warp i flara), Zhang+ (pył). Profile pionowe: gaussy o szerokości równoważnej sech²/exp.
+float Rk(float r){ return r / KPC; }
+float hOld(float r){ return KPC * 0.34 * exp(max(Rk(r) - 8.0, 0.0) / 14.0); }
+float hYoung(float r){ return KPC * min(0.09 * exp(max(Rk(r) - 8.0, 0.0) / 3.5), 0.6); }
+float hDust(float r){ return KPC * 0.10 * exp(max(Rk(r) - 5.0, 0.0) / 9.0); }
+float hThickD(float r){ return KPC * 1.0 * exp(max(Rk(r) - 8.0, 0.0) / 7.7); }
+float fThick(float r){ return clamp(0.10 * exp(-(Rk(r) - 8.0) * (1.0 / 2.0 - 1.0 / 2.6)), 0.0, 0.2); }
+vec2  barXY(vec2 p){ return vec2(dot(p, BARD), dot(p, vec2(-BARD.y, BARD.x))); }
+float warpY(vec2 p, float amp){ float R = Rk(length(p)); float u = max(R - 10.7, 0.0) / 9.3;
+  return amp * KPC * 0.36 * u * u * cos(atan(p.y, p.x)); }
 
-const float S_DUST  = 0.28;   // dwa łuki pyłu w poprzeczce (0 = brak)
-const float WARP    = 3.2;    // postrzępienie krawędzi (w komórkach mapy)
-const float STAR_BG = 0.10;   // przyciemnienie tła pod gwiazdami
-const float ST_PROB = 0.75;   // zagęszczenie drobnych gwiazd w ramionach
-const float ST_GAIN = 0.9;    // ich jasność
+float erfA(float x){ float s = sign(x); x = abs(x); float t = 1.0 / (1.0 + 0.47047 * x);
+  return s * (1.0 - t * (0.3480242 + t * (-0.0958798 + t * 0.7478556)) * exp(-x * x)); }
+// dokładna całka gaussa (środek c, szerokość h) po odcinku promienia
+float wG(float y0, float y1, float c, float h, float dt){
+  float dy = y1 - y0;
+  if (abs(dy) > 1e-4 * h) return (erfA((y1 - c) / h) - erfA((y0 - c) / h)) / (2.0 * dy) * dt;
+  float y = 0.5 * (y0 + y1) - c; return exp(-y * y / (h * h)) / (1.7725 * h) * dt; }
+float hash(vec2 p){ p = fract(p * vec2(443.897, 441.423)); p += dot(p, p.yx + 19.19); return fract((p.x + p.y) * p.x); }
 
-// ---------------------------------------------------------------- noise
+// szum 3D: trójliniowo interpolowana losowa krata, oktawy obracane
+float n3(vec3 p){ return textureLod(nz, p, 0.0).r; }
+float fbm3(vec3 p, int oct){
+  float s = 0.0, a = 0.5, n = 0.0;
+  for (int i = 0; i < 8; i++) {
+    if (i >= oct) break;
+    s += a * n3(p); n += a;
+    p = vec3(0.80 * p.x - 0.60 * p.z, p.y, 0.60 * p.x + 0.80 * p.z) * 2.03 + vec3(0.37, 0.11, 0.71);
+    p.xy = vec2(0.6 * p.x + 0.8 * p.y, -0.8 * p.x + 0.6 * p.y);
+    a *= 0.5;
+  }
+  return s / n;
+}
+float stretch(float v, float k){ return clamp((v - 0.5) * k + 0.5, 0.0, 1.0); }
+
+// zgrubienie centralne B/P („orzeszek” z płatami X) + długa cienka poprzeczka + jądro
+float bulgeD(vec3 p){
+  vec2 b = barXY(p.xz);
+  float y = p.y;
+  float m = pow(pow(abs(b.x) / 0.085, 2.4) + pow(abs(b.y) / 0.042, 2.4), 1.0 / 2.4);
+  float yl = min(0.6 * abs(b.x), 0.85 * KPC) * smoothstep(0.004, 0.03, abs(b.x));
+  float v = 0.55 * exp(-y * y / (0.55 * KPC * 0.55 * KPC)) + 0.45 * exp(-pow((abs(y) - yl) / (0.40 * KPC), 2.0));
+  float bp = exp(-m * m * 1.6) * v;
+  float lb = 0.5 * exp(-pow(abs(b.x) / 0.135, 4.0) - b.y * b.y / (0.028 * 0.028) - y * y / (0.2 * KPC * 0.2 * KPC));
+  float nuc = 2.5 * exp(-length(p) / 0.006);
+  return bp + lb + nuc;
+}
+
+void main(){
+  vec2 uv = (2.0 * gl_FragCoord.xy - res) / res.y;
+  vec3 rd = normalize(cf + (uv.x * fy) * cr + (uv.y * fy) * cu);
+  vec3 ro = cp;
+  pxa = 2.0 * fy / res.y;
+  float t0 = 0.0, t1 = 1e9;
+  if (abs(rd.y) > 1e-6) {
+    float a = (-YB - ro.y) / rd.y, b = (YB - ro.y) / rd.y;
+    t0 = max(t0, min(a, b)); t1 = min(t1, max(a, b));
+  } else if (abs(ro.y) > YB) t1 = -1.0;
+  float R = 0.62;
+  float A = dot(rd.xz, rd.xz), B = dot(ro.xz, rd.xz), C = dot(ro.xz, ro.xz) - R * R;
+  float D = B * B - A * C;
+  if (D < 0.0 || A < 1e-9) { if (C > 0.0) t1 = -1.0; }
+  else { float s = sqrt(D); t0 = max(t0, (-B - s) / A); t1 = min(t1, (-B + s) / A); }
+  vec3 col = vec3(0.0);
+  if (t1 > t0) {
+    const int N = 90;
+    float a = max(t0, 0.0004), b = max(t1, a * 1.001);
+    float la = log(a), lb = log(b);
+    float jit = hash(gl_FragCoord.xy + fract(time) * 17.0);
+    vec3 T = vec3(1.0);
+    float tp = a;
+    for (int i = 1; i <= N; i++) {
+      float tn = exp(mix(la, lb, (float(i) - 1.0 + jit) / float(N)));
+      if (i == N) tn = b;
+      float dt = tn - tp;
+      vec3 p0 = ro + rd * tp, p1 = ro + rd * tn;
+      vec3 pm = 0.5 * (p0 + p1);
+      // dysk: próbka tam, gdzie odcinek jest najbliżej płaszczyzny (profil pionowy całkowany dokładnie)
+      float ts = (p0.y * p1.y < 0.0) ? tp + dt * (p0.y / (p0.y - p1.y)) : (abs(p0.y) < abs(p1.y) ? tp : tn);
+      vec3 ps = ro + rd * ts;
+      float r = length(ps.xz);
+      float fp = max(ts * pxa, 1e-7);                          // rozmiar piksela w tym miejscu
+      vec3 em = vec3(0.0); float tau = 0.0;
+
+      // ---- zgrubienie centralne i poprzeczka (prawdziwa bryła 3D)
+      float bd = bulgeD(pm);
+      if (bd > 1e-4) {
+        float nb = fbm3(vec3(pm.x, pm.y * 1.3, pm.z) * 70.0 / 64.0, 3);
+        em += vec3(1.00, 0.72, 0.46) * 260.0 * BULGE_GAIN * bd * (0.8 + 0.4 * nb) * dt;
+      }
+
+      // ---- dysk
+      float ho = hOld(r), hy = hYoung(r), hd = hDust(r);
+      float yw = warpY(ps.xz, 1.0), ywg = warpY(ps.xz, 2.7);
+      float y0 = p0.y, y1 = p1.y;
+      float wOld = wG(y0, y1, yw, ho, dt);
+      float wTk  = wG(y0, y1, yw, hThickD(r), dt);
+      float wYg  = wG(y0, y1, ywg, hy, dt);
+      float wD   = wG(y0, y1, ywg, hd, dt);
+      if (r < 0.58 && (wOld + wTk + wYg) > 1e-5) {
+        vec2 q2 = vec2(ps.x, -ps.z);
+        float lodF = clamp(log2(fp / sqrt(max(abs(rd.y), 0.05)) * 1024.0 / (2.0 * HALF)), 0.0, 6.0);
+        vec4 f = textureLod(fld, q2 / (2.0 * HALF) + 0.5, lodF);
+        float glow = f.r * 4.0, band = f.g, lane = f.b * 2.0, pk = f.a * 2.0;
+        // szum 3D: liczba oktaw rośnie, gdy podchodzimy bliżej
+        float k0 = 55.0;
+        int oct = clamp(1 + int(floor(log2(1.0 / (fp * 3.0 * k0)))), 2, 6);
+        vec3 P = vec3(ps.x, ps.y * 1.8, ps.z) * k0 / 64.0;
+        float nA = fbm3(P, oct);
+        float nB = fbm3(P * 2.7 + 5.1, clamp(oct - 2, 2, 4));
+        float nR = 1.0 - abs(2.0 * fbm3(P * 1.9 + 9.3, clamp(oct - 1, 2, 5)) - 1.0);   // grzbiety: włókna pyłu
+        float cA = stretch(nA, 2.6), cB = stretch(nB, 2.8);
+        // stare gwiazdy (gładko, dysk cienki + gruby), młode gwiazdy w ramionach (grudkowato), obszary HII
+        vec3 cDisk = mix(vec3(1.00, 0.95, 1.04), vec3(0.95, 0.92, 1.11), smoothstep(0.08, 0.17, r));
+        cDisk = mix(cDisk, vec3(0.90, 0.95, 1.13), smoothstep(0.30, 0.46, r));
+        float ft = fThick(r);
+        em += cDisk * glow * (0.45 + 0.6 * cA) * ((1.0 - ft) * wOld + ft * wTk);
+        em += vec3(0.70, 0.84, 1.18) * band * 1.5 * smoothstep(0.30, 0.75, cA) * wYg;
+        float hii = band * min(pk, 1.5) * pow(smoothstep(0.62, 0.92, cB), 2.0);
+        em += vec3(1.35, 0.40, 0.70) * hii * 2.4 * wG(y0, y1, ywg, hy * 0.6, dt);
+        // pył: pasma przy wewnętrznych brzegach ramion + rozproszony w ramionach, porwany w 3D na włókna
+        float fil = mix(0.25, 1.9, smoothstep(0.45, 0.9, nR)) * mix(0.4, 1.3, cA);
+        tau = (lane * 2.6 + band * 0.35 + glow * 0.08) * fil * wD;
+      }
+      vec3 tr = exp(-tau * vec3(1.0, 1.3, 1.7));
+      em *= smoothstep(0.002, 0.025, 0.5 * (tp + tn));   // bliskie gwiazdy widać jako punkty, nie jako mgłę
+      col += T * em * (tr + 1.0) * 0.5;
+      T *= tr;
+      tp = tn;
+      if (max(T.r, max(T.g, T.b)) < 0.01) break;
+    }
+  }
+  col += vec3(0.002, 0.002, 0.004);
+  if (tm > 0.5) col = 1.0 - exp(-col);
+  o = vec4(col, 1.0);
+}
+</script>
+<script id="bakeFS" type="x-shader">#version 300 es
+precision highp float;
+// Pole ramion spiralnych liczone raz przy starcie z parametrycznego opisu ramion (wersja proceduralna 2D).
+// R: poświata dysku i ramion /4, G: pasma młodych gwiazd, B: pył w ramionach /2, A: skłonność do obszarów HII /2
+out vec4 o;
+#define TAU 6.28318531
+const vec4 ARM[71] = vec4[71](
+    vec4(0.1080, 2.627, 0.87, 1.03), vec4(0.1234, 1.352, 0.74, 0.64),
+    vec4(0.1350, 0.997, 1.13, 0.99), vec4(0.1530, 0.921, 0.93, 0.08),
+    vec4(0.1813, 0.728, 0.97, 0.24), vec4(0.2043, 0.848, 0.97, 1.42),
+    vec4(0.2327, 0.857, 0.94, 1.03), vec4(0.2543, 0.806, 0.91, 0.40),
+    vec4(0.2886, 0.708, 0.90, 0.42), vec4(0.3350, 0.753, 1.26, 0.64),
+    vec4(0.3701, 0.386, 0.69, 0.52), vec4(0.4085, 0.004, 0.04, 0.00),
+    vec4(0.4400, 0.000, 0.00, 0.00), vec4(0.1220, 1.307, 0.56, 0.23),
+    vec4(0.1334, 1.320, 0.79, 0.81), vec4(0.1400, 0.916, 1.00, 0.27),
+    vec4(0.1606, 0.962, 0.91, 0.54), vec4(0.1825, 0.818, 0.98, 0.89),
+    vec4(0.2130, 0.739, 0.98, 0.39), vec4(0.2354, 0.651, 0.84, 0.42),
+    vec4(0.2764, 0.698, 1.06, 0.44), vec4(0.3250, 0.584, 1.01, 0.16),
+    vec4(0.3500, 0.621, 1.10, 0.41), vec4(0.3893, 0.445, 0.90, 0.14),
+    vec4(0.4115, 0.068, 0.19, 0.01), vec4(0.4350, 0.034, 0.00, 0.00),
+    vec4(0.1020, 0.000, 0.62, 0.01), vec4(0.1080, 0.040, 0.74, 0.11),
+    vec4(0.1218, 0.283, 0.91, 0.22), vec4(0.1427, 0.298, 0.84, 0.36),
+    vec4(0.1613, 0.283, 0.95, 0.93), vec4(0.1917, 0.363, 1.13, 0.76),
+    vec4(0.2280, 0.311, 1.22, 0.12), vec4(0.2790, 0.025, 0.42, 0.22),
+    vec4(0.3200, 0.000, 0.06, 0.00), vec4(0.0980, 0.000, 0.35, 0.98),
+    vec4(0.0955, 0.247, 0.79, 0.04), vec4(0.0987, 0.235, 1.05, 0.01),
+    vec4(0.1074, 0.292, 0.97, 0.70), vec4(0.1313, 0.282, 0.82, 0.16),
+    vec4(0.1550, 0.369, 0.87, 0.09), vec4(0.1787, 0.293, 0.70, 0.00),
+    vec4(0.1949, 0.428, 0.81, 0.01), vec4(0.2150, 0.136, 0.45, 0.02),
+    vec4(0.2501, 0.236, 1.00, 0.46), vec4(0.2817, 0.109, 0.64, 0.07),
+    vec4(0.3130, 0.029, 0.72, 0.08), vec4(0.3517, 0.195, 0.70, 0.21),
+    vec4(0.3800, 0.054, 0.26, 0.04), vec4(0.4237, 0.085, 0.34, 0.00),
+    vec4(0.4650, 0.054, 0.13, 0.01), vec4(0.1930, 0.178, 0.59, 0.08),
+    vec4(0.2134, 0.183, 0.78, 0.02), vec4(0.2563, 0.140, 0.75, 0.37),
+    vec4(0.2892, 0.135, 0.93, 0.08), vec4(0.3344, 0.075, 0.58, 0.01),
+    vec4(0.3680, 0.045, 0.47, 0.00), vec4(0.4055, 0.000, 0.12, 0.00),
+    vec4(0.4300, 0.000, 0.00, 0.00), vec4(0.0880, 0.000, 0.30, 1.33),
+    vec4(0.0700, 0.000, 0.63, 1.76), vec4(0.0650, 0.000, 1.20, 1.29),
+    vec4(0.0680, 0.000, 1.23, 0.78), vec4(0.0805, 0.000, 1.07, 1.22),
+    vec4(0.1120, 0.000, 0.80, 0.77), vec4(0.0800, 0.000, 0.37, 2.04),
+    vec4(0.0575, 0.000, 0.87, 2.23), vec4(0.0540, 0.000, 1.02, 2.55),
+    vec4(0.0595, 0.000, 1.10, 1.37), vec4(0.0750, 0.000, 1.19, 0.96),
+    vec4(0.1000, 0.000, 0.63, 1.26));
+// (początek w tablicy, liczba węzłów, kąt startowy): 2 ramiona główne, 3 poboczne, 2 łuki wokół poprzeczki
+const ivec3 INFO[7] = ivec3[7](
+    ivec3(0, 13, 30), ivec3(13, 13, 210), ivec3(26, 9, 90), ivec3(35, 16, 240),
+    ivec3(51, 8, 270), ivec3(59, 6, 60), ivec3(65, 6, 240));
+const float BASE[8] = float[8](0.259, 0.181, 0.473, 0.353, 0.347, 0.224, 0.141, 0.108);   // profil radialny dysku
+const vec2 W_MAIN  = vec2(0.0339, 0.0272);   // szerokość poświaty do wewnątrz / na zewnątrz
+const vec2 W_MINOR = vec2(0.0279, 0.0145);
+
 float hash12(vec2 p)
 {
     vec3 p3 = fract(vec3(p.xyx) * 0.1031);
@@ -85,325 +262,61 @@ float ridged(vec2 p, int oct)
 }
 vec2 rotv(vec2 p, float a) { float c = cos(a), s = sin(a); return vec2(c*p.x - s*p.y, s*p.x + c*p.y); }
 
-// kropki (gwiazdy / obszary HII) – siatka z losowym punktem w komórce
-// zwraca jasność, rozmiar w pikselach stały
-float dots(vec2 p, float scale, float prob, float px, float sizePx, float seed, out float rnd)
+vec4 nodeAt(int off, int n, float x)           // Catmull-Rom dla promienia, liniowo dla reszty
 {
-    vec2 q = p * scale;
-    vec2 id = floor(q);
-    float best = 0.0; rnd = 0.0;
-    for (int j = -1; j <= 1; j++)
-    for (int i = -1; i <= 1; i++) {
-        vec2 c  = id + vec2(i, j);
-        vec2 h  = hash22(c + seed);
-        float h2 = hash12(c * 1.37 + seed * 3.1);
-        if (h2 > prob) continue;
-        vec2 o  = c + 0.15 + 0.7 * h;
-        float d = length(q - o) / scale / px;            // w pikselach
-        float sz = sizePx * (0.6 + 0.8 * fract(h2 * 91.7));
-        float v = exp(-d * d / (sz * sz));
-        if (v > best) { best = v; rnd = fract(h2 * 53.1); }
-    }
-    return best;
+    int i = clamp(int(floor(x)), 0, n - 2);
+    float f = x - float(i);
+    vec4 b = ARM[off + i], c = ARM[off + i + 1];
+    float a = ARM[off + max(i - 1, 0)].x, d = ARM[off + min(i + 2, n - 1)].x;
+    vec4 r = mix(b, c, clamp(f, 0.0, 1.0));
+    f = clamp(f, -0.5, 1.5);
+    r.x = b.x + 0.5 * f * (c.x - a + f * (2.0*a - 5.0*b.x + 4.0*c.x - d + f * (3.0*(b.x - c.x) + d - a)));
+    return r;
 }
 
-
-
-// kaskada multiplikatywna: detal fraktalny poniżej skali głównej struktury.
-// Oktawy dochodzą stopniowo, gdy ich szczegóły mają już kilka pikseli -> nieskończone przybliżanie.
-// ridge = 1 -> włókniste filamenty (pył), 0 -> miękkie kłęby (światło)
-float cascade(vec2 p, float px, float f0, float amp, float seed, float ridge)
-{
-    float m = 1.0, f = f0;
-    vec2 q = rotv(p, 0.5 + seed) * f0 + seed;
-    for (int i = 0; i < 16; i++) {
-        float vis = smoothstep(4.0, 12.0, 1.0 / (f * px));
-        if (vis <= 0.0) break;
-        float n = vnoise(q);
-        float rd = 1.0 - abs(2.0 * n - 1.0);
-        float v = mix(2.0 * n - 1.0, 2.2 * rd * rd - 0.9, ridge);
-        m *= 1.0 + amp * vis * v;
-        q = M2 * q + 13.7;
-        f *= 2.0;
-    }
-    return m;
-}
-
-// warstwy gwiazd: kolejne, coraz gęstsze siatki odsłaniane przy zbliżaniu
-// dens – jasność, prob – ułamek zajętych komórek, warm – 0: niebiesko-białe, 1: kremowe
-vec3 starLayers(vec2 p, float px, float prob, float warm)
-{
-    vec3 c = vec3(0.0);
-    float sc = 125.0;
-    for (int L = 0; L < 10; L++) {
-        float vis = smoothstep(2.0, 5.0, 1.0 / (sc * px));
-        if (vis <= 0.0) break;
-        vec2 q = p * sc + 7.7 * float(L);
-        vec2 id = floor(q);
-        float h = hash12(id + 17.0 * float(L));
-        if (h < prob) {
-            float k  = h / prob;
-            vec2  o  = id + 0.2 + 0.6 * hash22(id + 3.1 * float(L) + 0.5);
-            float b  = pow(fract(k * 71.3), 4.0);               // rozkład potęgowy jasności
-            float sz = 0.65 + 0.75 * b;                         // w pikselach
-            float d  = length(q - o) / sc / px;
-            float t  = fract(k * 13.7);
-            vec3 tint = t < 0.45 ? vec3(0.72, 0.86, 1.0) : (t < 0.85 ? vec3(1.0, 0.97, 0.95) : vec3(1.0, 0.70, 0.66));
-            tint = mix(tint, vec3(1.0, 0.88, 0.66), warm);
-            c += tint * exp(-d * d / (sz * sz)) * (0.35 + 2.2 * b) * vis;
-        }
-        sc *= 2.3;
-    }
-    return c;
-}
-
-// ---------------------------------------------------------------- mapa z Buffer B
-float yAt(ivec2 c)                          // jasność, siatka 576x576
-{
-    c = clamp(c, 0, 575);
-    return texelFetch(iChannel1, c >> 1, 0)[(c.x & 1) + 2 * (c.y & 1)] - 2.0;
-}
-vec4 cAt(ivec2 c) { return texelFetch(iChannel1, clamp(c, 0, 287) + ivec2(288, 0), 0); }
-
-vec4 cubic(float f) { return vec4(f*(-0.5+f*(1.0-0.5*f)), 1.0+f*f*(-2.5+1.5*f), f*(0.5+f*(2.0-1.5*f)), f*f*(-0.5+0.5*f)); }
-float lumaMap(vec2 q)                       // Catmull-Rom: ostra interpolacja bez kratki
-{
-    q -= 0.5;
-    vec2 f = fract(q); ivec2 i = ivec2(floor(q));
-    vec4 wx = cubic(f.x), wy = cubic(f.y);
-    float s = 0.0;
-    for (int y = 0; y < 4; y++)
-        s += wy[y] * dot(wx, vec4(yAt(i + ivec2(-1, y-1)), yAt(i + ivec2(0, y-1)), yAt(i + ivec2(1, y-1)), yAt(i + ivec2(2, y-1))));
-    return s;
-}
-vec3 chromaMap(vec2 q)                      // barwa + gęstość gwiazd, dwuliniowo
-{
-    q = q * 0.5 - 0.5;
-    vec2 f = fract(q); ivec2 i = ivec2(floor(q));
-    return mix(mix(cAt(i).xyz, cAt(i + ivec2(1, 0)).xyz, f.x),
-               mix(cAt(i + ivec2(0, 1)).xyz, cAt(i + ivec2(1, 1)).xyz, f.x), f.y);
-}
-
-vec3 galaxy(vec2 p, float px, int oct)
-{
-    if (max(abs(p.x), abs(p.y)) > 0.598) return vec3(0.0);
-    float r = length(p);
-    vec2  q = (p + 0.6) / 1.2 * 576.0;
-    float deep = smoothstep(1.6e-4, 1.0e-5, px);              // 0: cała galaktyka, 1: głębokie zbliżenie
-
-    float near = smoothstep(7.0e-4, 1.6e-4, px);              // detal proceduralny narasta przy zbliżaniu
-
-    // szum odkształca mapę poniżej jej rozdzielczości -> postrzępione krawędzie zamiast rozmycia
-    float n1 = fbm(rotv(p, 0.6) * 150.0 + 4.1, oct);
-    float n2 = fbm(rotv(p, 1.9) * 150.0 + 31.0, oct);
-    float n3 = fbm(rotv(p, 0.3) * 330.0 + 11.0, oct);
-    vec2 qw = q + (vec2(n1, n2) - 0.5) * WARP * mix(0.4, 0.75, near);
-    vec3 m = vec3(lumaMap(qw), 0.0, 0.0);
-    vec3 ch = chromaMap(qw); m.yz = ch.xy;
-    float dens = clamp(ch.z, 0.0, 1.0);
-
-    ivec2 iq = ivec2(q);
-    float low = 0.25 * (yAt(iq + ivec2(9, 4)) + yAt(iq - ivec2(9, 4)) + yAt(iq + ivec2(-4, 9)) + yAt(iq + ivec2(4, -9)));
-    float rel  = m.x - low;                                   // >0 zgęstek, <0 pas pyłu
-    float bar  = smoothstep(0.02, 0.08, -m.y) * smoothstep(0.17, 0.12, r);
-    float pink = smoothstep(0.035, 0.11, m.z + 0.35 * min(m.y, 0.0) + 0.02) * (1.0 - bar) * smoothstep(0.02, 0.06, m.z);
-    float act  = clamp(dens * 1.6 + abs(rel) * 5.0 + pink * 0.5, 0.0, 1.0);   // ile się tu dzieje
-
-    m.x += rel * 0.24 * (1.0 - bar) * smoothstep(0.012, 0.06, abs(rel));   // lekkie wyostrzenie
-
-    // jasność + barwa -> RGB -> przestrzeń addytywna
-    float Y = m.x; vec2 C = m.yz * mix(1.16, 1.0, bar);
-    vec3 rgb = vec3(Y + C.y, 0.0, Y + C.x);
-    rgb.g = (Y - 0.3 * rgb.r - 0.2 * rgb.b) / 0.5;
-    vec3 col = -log(1.0 - clamp(rgb, 0.0, 0.985));
-
-    // ---- drobny detal
-    float cL = cascade(p, px, 420.0, 0.16, 5.0, 0.0);
-    float g  = (n3 - 0.5) * 1.5 + (n1 - 0.5) * 0.7;
-    col *= 1.0 - STAR_BG * dens;                              // miejsce na światło gwiazd dodawanych niżej
-    col *= max(1.0 + g * (0.08 + 0.75 * act) * mix(0.28, 0.42, near) * (1.0 - 0.85 * bar), 0.15) * mix(1.0, cL, 1.0 - 0.5 * bar);
-
-    // włókna pyłu tam, gdzie mapa jest ciemniejsza od otoczenia
-    float dusty = smoothstep(0.004, 0.05, -rel) * smoothstep(0.05, 0.2, low) * smoothstep(0.012, 0.045, m.z) * mix(0.45, 1.0, near);
-    float tau = 0.0;
-    if (dusty > 0.01) {
-        float fil = smoothstep(0.45, 0.85, ridged(p * 120.0 + vec2(n2, n1) * 2.0, oct));
-        tau = dusty * (fil * 0.50 - 0.08) * mix(1.0, 0.45, bar) * cascade(p, px, 420.0, 0.40, 1.0, 0.30);
-    }
-    if (deep > 0.0) {                                         // przy zbliżeniu poświata rozpada się na obłoki
-        float dd = smoothstep(0.60, 2.60, cascade(p, px, 500.0, 0.34, 2.0, 0.22));
-        tau += deep * dd * 1.4 * (1.0 - 0.6 * bar);
-        col *= 1.0 - 0.30 * deep;
-    }
-    if (r < 0.1) {                                            // dwa cienkie łuki pyłu w poprzeczce
-        float tw = 7.2e-4 / (r * r + 1e-6);
-        float da = atan(p.y, p.x) - 0.72 + tw + (n1 - 0.5) * 0.10;
-        da -= PI * floor(da / PI + 0.5);
-        float ds = r * da / sqrt(1.0 + 4.0 * tw * tw);
-        tau += S_DUST * exp(-ds * ds / 7.0e-7) * smoothstep(0.016, 0.022, r) * smoothstep(0.088, 0.070, r) * smoothstep(0.25, 0.65, n3);
-    }
-    col *= exp(-tau * vec3(0.70, 1.05, 1.18));
-
-    // mgławice HII: jaśniejsze, ziarniste wnętrza
-    col += vec3(0.75, 0.22, 0.36) * pink * smoothstep(0.50, 0.75, 0.5 * n3 + 0.5 * n1 + 0.05) * mix(0.25, 0.8, near);
-
-    // ---- drobne gwiazdy wg zmierzonej gęstości
-    float glow = clamp(m.x * 1.3, 0.0, 1.0);
-    float prob = clamp(0.06 * glow + ST_PROB * sqrt(dens) * (0.55 + 0.9 * n3) + 0.12 * bar + (0.22 * near + 0.25 * deep) * glow, 0.0, 0.85);
-    vec3 st = starLayers(p, px, prob, clamp(bar, 0.0, 1.0));
-    st = mix(st, st.r * vec3(1.0, 0.62, 0.72), pink * 0.7);
-    col += st * (0.16 + ST_GAIN * dens + 0.25 * bar + 0.8 * deep) * (1.0 + 0.9 * near * (1.0 - deep)) * exp(-max(tau, 0.0) * 0.4);
-
-    // ---- duże gwiazdy i gromady kuliste na prawdziwych pozycjach
-    vec4 s = texelFetch(iChannel1, ivec2(int(cAt(ivec2(q * 0.5)).w + 0.5) - 1, 288), 0);
-    float d  = length(p - s.xy) / px;
-    float sz = clamp(0.0017 / px, 1.0, 4.5) * (0.45 + 0.8 * s.z);
-    vec3 tint = mix(vec3(0.95, 0.98, 1.0), vec3(1.0, 0.72, 0.34), smoothstep(0.1, 0.9, s.w - 1.0));
-    col += tint * (exp(-d * d / (sz * sz)) * (0.35 + 2.6 * s.z) + 0.10 * s.z * exp(-d / (sz * 2.2)));
-    return col;
-}
-
-
-// ===== koniec funkcji 2D =====
-out vec4 o;
-const float HALF = 0.6;     // mapa obejmuje [-0.6,0.6]^2
-const float YB = 0.18;      // grubość obszaru liczenia (|y|<YB)
-
-vec3 lin(vec3 c){ return -log(max(1.0 - min(c, vec3(0.996)), 1e-4)); }
-float lum(vec3 c){ return dot(c, vec3(0.3, 0.55, 0.15)); }
-// ===== model struktury (jednostki mapy: promień dysku ~0.5 = ~15 kpc) =====
-// Źródła: Bland-Hawthorn & Gerhard 2016 (dysk cienki/gruby), Wegg+2015, Ciambur+2017 (bar, B/P „orzeszek”),
-// Gaia EDR3 (warp i flara), Zhang+ (pył). Profile pionowe to gaussy o szerokości równoważnej sech²/exp.
-const float KPC = 0.0327;
-const vec2  BAR = vec2(-0.6589, 0.7522);           // oś poprzeczki zmierzona na mapie
-float Rk(float r){ return r / KPC; }
-uniform float BULGE_GAIN;   // mapa 2D ma przepalone centrum: przy widoku z boku bulge trzeba rozjaśnić
-float hOld(float r){ return KPC * 0.34 * exp(max(Rk(r) - 8.0, 0.0) / 14.0); }            // dysk cienki ~0.3 kpc, flara
-float hYoung(float r){ return KPC * min(0.09 * exp(max(Rk(r) - 8.0, 0.0) / 3.5), 0.6); } // młode gwiazdy/HII ~75 pc
-float hDust(float r){ return KPC * 0.10 * exp(max(Rk(r) - 5.0, 0.0) / 9.0); }            // pył ~90 pc, flara
-float hThickD(float r){ return KPC * 1.0 * exp(max(Rk(r) - 8.0, 0.0) / 7.7); }           // dysk gruby ~0.9 kpc
-float fThick(float r){ return clamp(0.12 * exp(-(Rk(r) - 8.0) * (1.0 / 2.0 - 1.0 / 2.6)), 0.0, 0.35); }
-vec2  barXY(vec2 p){ return vec2(dot(p, BAR), dot(p, vec2(-BAR.y, BAR.x))); }
-float fBulge(vec2 p){ vec2 b = barXY(p); return exp(-(b.x * b.x / (0.075 * 0.075) + b.y * b.y / (0.045 * 0.045))); }
-float warpY(vec2 p, float amp){ float R = Rk(length(p)); float u = max(R - 10.7, 0.0) / 9.3;
-  return amp * KPC * 0.36 * u * u * cos(atan(p.y, p.x)); }   // linia węzłów ~ kierunek Słońce–centrum
-float hThick(float r){ return hOld(r); }
-float erfA(float x){ float s = sign(x); x = abs(x); float t = 1.0 / (1.0 + 0.47047 * x);
-  return s * (1.0 - t * (0.3480242 + t * (-0.0958798 + t * 0.7478556)) * exp(-x * x)); }
-float h3(vec3 p){ p = fract(p * 0.1031); p += dot(p, p.zyx + 31.32); return fract((p.x + p.y) * p.z); }
-float vn(vec3 x){ vec3 i = floor(x), f = fract(x); f = f * f * (3.0 - 2.0 * f);
-  return mix(mix(mix(h3(i), h3(i + vec3(1,0,0)), f.x), mix(h3(i + vec3(0,1,0)), h3(i + vec3(1,1,0)), f.x), f.y),
-             mix(mix(h3(i + vec3(0,0,1)), h3(i + vec3(1,0,1)), f.x), mix(h3(i + vec3(0,1,1)), h3(i + vec3(1,1,1)), f.x), f.y), f.z); }
-float wG(float y0, float y1, float c, float h, float dt){
-  float dy = y1 - y0;
-  if (abs(dy) > 1e-4 * h) return (erfA((y1 - c) / h) - erfA((y0 - c) / h)) / (2.0 * dy) * dt;
-  float y = 0.5 * (y0 + y1) - c; return exp(-y * y / (h * h)) / (1.7725 * h) * dt; }
-float hash(vec2 p){ p = fract(p * vec2(443.897, 441.423)); p += dot(p, p.yx + 19.19); return fract((p.x + p.y) * p.x); }
 
 void main(){
-  vec2 uv = (2.0 * gl_FragCoord.xy - res) / res.y;
-  vec3 rd = normalize(cf + (uv.x * fy) * cr + (uv.y * fy) * cu);
-  vec3 ro = cp;
-  pxa = 2.0 * fy / res.y;
-  // przecięcie z płytą |y|<YB
-  float t0 = 0.0, t1 = 1e9;
-  if (abs(rd.y) > 1e-6) {
-    float a = (-YB - ro.y) / rd.y, b = (YB - ro.y) / rd.y;
-    t0 = max(t0, min(a, b)); t1 = min(t1, max(a, b));
-  } else if (abs(ro.y) > YB) t1 = -1.0;
-  // przecięcie z walcem r<0.62
-  float R = 0.62;
-  float A = dot(rd.xz, rd.xz), B = dot(ro.xz, rd.xz), C = dot(ro.xz, ro.xz) - R * R;
-  float D = B * B - A * C;
-  if (D < 0.0 || A < 1e-9) { if (C > 0.0) t1 = -1.0; }
-  else { float s = sqrt(D); t0 = max(t0, (-B - s) / A); t1 = min(t1, (-B + s) / A); }
-  vec3 col = vec3(0.0);
-  if (t1 > t0) {
-    const int N = 90;
-    float a = max(t0, 0.0004), b = max(t1, a * 1.001);
-    float la = log(a), lb = log(b);
-    float jit = hash(gl_FragCoord.xy + fract(time) * 17.0);
-    vec3 T = vec3(1.0);
-    float tp = a;
-    // detal 2D w punkcie przecięcia promienia z płaszczyzną dysku
-    vec3 ratio = vec3(1.0); vec2 pcx = vec2(1e9);
-    float tc = abs(rd.y) > 1e-4 ? -ro.y / rd.y : -1.0;
-    if (tc > a && tc < b) {
-      vec3 pc = ro + rd * tc; pcx = pc.xz;
-      float pxc = max(tc * pxa / sqrt(max(abs(rd.y), 0.02)), 1e-7);
-      int oct = clamp(3 + int(log(1.0 / (pxc * 970.0)) * 1.6), 3, 12);
-      vec3 g = galaxy(vec2(pc.x, -pc.z), pxc, oct);
-      float lc0 = clamp(log2(pxc * 2048.0 / (2.0 * HALF)), 0.0, 8.0);
-      vec3 e0 = lin(textureLod(map, vec2(0.5 + pc.x / (2.0 * HALF), 0.5 - pc.z / (2.0 * HALF)), lc0).rgb);
-      ratio = clamp((g + 0.003) / (e0 + 0.003), 0.0, 8.0);
-      // wewnątrz dysku nie ma „podłogi”: detal 2D tylko gdy patrzymy z zewnątrz warstwy
-      float hc = hThick(length(ro.xz));
-      ratio = mix(vec3(1.0), ratio, smoothstep(1.0 * hc, 3.0 * hc, abs(ro.y)));
-    }
-    for (int i = 1; i <= N; i++) {
-      float tn = exp(mix(la, lb, (float(i) - 1.0 + jit) / float(N)));
-      if (i == N) tn = b;
-      float dt = tn - tp;
-      vec3 p0 = ro + rd * tp, p1 = ro + rd * tn;
-      vec3 pm = 0.5 * (p0 + p1);
-      // próbka mapy tam, gdzie odcinek jest najbliżej płaszczyzny dysku
-      float ts = (p0.y * p1.y < 0.0) ? tp + dt * (p0.y / (p0.y - p1.y)) : (abs(p0.y) < abs(p1.y) ? tp : tn);
-      vec3 ps = ro + rd * ts;
-      float r = length(ps.xz);
-      vec2 mu = vec2(0.5 + ps.x / (2.0 * HALF), 0.5 - ps.z / (2.0 * HALF));
-      float lod = clamp(log2(max(ts * pxa / sqrt(max(abs(rd.y), 0.05)), 1e-7) * 2048.0 / (2.0 * HALF)), 0.0, 8.0);
-      { float hh = hOld(length(ps.xz)) + 0.6 * KPC * fBulge(ps.xz); lod = min(lod + 3.0 * smoothstep(0.2, 1.5, abs(ps.y) / hh), 9.0); }
-      vec3 c  = textureLod(map, mu, lod).rgb;
-      vec3 cm = textureLod(map, mu, lod + 3.0).rgb;
-      float mask = 1.0 - smoothstep(0.53, 0.6, r);
-      vec3 E = lin(c) * mask;
-      { vec2 dd = ps.xz - pcx; float hh = hThick(r); E *= mix(vec3(1.0), ratio, exp(-dot(dd, dd) / (4.0 * hh * hh))); }
-      // grudkowatość 3D (rozbija pionowe kolumny przy zbliżeniu)
-      float ho = hOld(r), hy = hYoung(r), hd = hDust(r);
-      vec3 q = vec3(ps.x, ps.y * 3.0, ps.z);
-      float fade = 1.0 - smoothstep(0.0, 0.004, ts * pxa * 20.0);
-      float n1 = vn(q * 260.0) * 0.65 + vn(q * 700.0) * 0.35;
-      float n2 = vn(q * 330.0 + 7.0) * 0.6 + vn(q * 900.0 + 3.0) * 0.4;
-      float clump = mix(1.0, 0.45 + 1.1 * n1, fade);
-      float dclump = mix(1.0, smoothstep(0.25, 0.85, n2) * 2.2, fade);
-      // płaszczyzna dysku: warp zewnętrzny (gaz/pył mocniej) + drobne pofalowanie
-      float yw = warpY(ps.xz, 1.0), ywg = warpY(ps.xz, 2.7);
-      float ym = ywg + (vn(vec3(ps.xz * 140.0, 5.3)) - 0.5) * 0.8 * hy;
-      float y0 = p0.y, y1 = p1.y;
-      // wagi pionowe (dokładna całka gaussa na odcinku)
-      float wOld = wG(y0, y1, yw, ho, dt);
-      float wTk  = wG(y0, y1, yw, hThickD(r), dt);
-      float wYg  = wG(y0, y1, ym, hy, dt);
-      float wD   = wG(y0, y1, ym, hd, dt);
-      // zgrubienie B/P: rdzeń + dwa płaty „X” rosnące wzdłuż poprzeczki
-      vec2 bxy = barXY(ps.xz);
-      float zc = min(0.42 * abs(bxy.x), 0.65 * KPC) * smoothstep(0.005, 0.03, abs(bxy.x));
-      float hb = 0.5 * KPC, hl = 0.28 * KPC;
-      float wB = 0.5 * wG(y0, y1, 0.0, hb, dt) + 0.25 * (wG(y0, y1, zc, hl, dt) + wG(y0, y1, -zc, hl, dt));
-      // długa poprzeczka poza B/P jest cienka (~180 pc)
-      float inBar = exp(-(bxy.x * bxy.x / (0.13 * 0.13) + bxy.y * bxy.y / (0.025 * 0.025)));
-      wOld = mix(wOld, wG(y0, y1, 0.0, 0.2 * KPC, dt), inBar * 0.6);
-      // pył: ciemne pasma mapy + składnik gładki proporcjonalny do jasności (gaz)
-      float lc = lum(lin(c)), lm = lum(lin(cm));
-      float dust = clamp((lm - lc) / max(lm, 1e-3) * 1.6, 0.0, 1.0) * mask;
-      float tau = (dust * 0.9 + 0.25 * lm * mask) * wD * dclump;
-      E *= clump;
-      vec3 tr = exp(-tau * vec3(1.0, 1.25, 1.6));
-      // emisja: gładka (stare gwiazdy) -> bulge / dysk cienki / gruby; detal (młode) -> cienka warstwa
-      vec3 Es = lin(textureLod(map, mu, lod + 4.0).rgb) * mask;
-      float fb = fBulge(ps.xz), ft = fThick(r);
-      float wS = fb * mix(BULGE_GAIN, 1.5, smoothstep(0.08, 0.6, abs(rd.y))) * wB + (1.0 - fb) * ((1.0 - ft) * wOld + ft * wTk);
-      vec3 em = max(Es * wS + (E - Es) * wYg, 0.0);
-      col += T * em * (tr + 1.0) * 0.5;
-      T *= tr;
-      tp = tn;
-      if (max(T.r, max(T.g, T.b)) < 0.01) break;
+  vec2 p = gl_FragCoord.xy / 1024.0 * 1.2 - 0.6;
+  float r = length(p);
+  if (r > 0.56) { o = vec4(0.0); return; }
+  float th = atan(p.y, p.x); if (th < 0.0) th += TAU;
+  int oct = 7;
+  float w1 = fbm(p * 16.0 + 3.0, 6) - 0.5;
+  float w2 = fbm(p * 55.0 + 8.0, oct) - 0.5;
+  float rw = r + w1 * 0.016 + w2 * 0.008;
+  float glow = 0.0;
+  for (int i = 0; i < 8; i++) { float u = (r - 0.08 - 0.05 * float(i)) / 0.032; glow += BASE[i] * exp(-u * u); }
+  glow *= smoothstep(0.50, 0.38, r);
+  float best = 0.0, bd = 1.0, bSp = 0.0, bPk = 0.0, bMain = 0.0;
+  for (int a = 0; a < 7; a++) {
+    int off = INFO[a].x, n = INFO[a].y;
+    vec2 wid = a < 2 ? W_MAIN : W_MINOR;
+    for (int k = 0; k < 3; k++) {
+      float x = (th * 57.29578 + 360.0 * float(k) - float(INFO[a].z)) / 30.0;
+      float m = float(n - 1);
+      if (x < -0.5 || x > m + 0.5) continue;
+      float ends = smoothstep(-0.5, 0.25, x) * smoothstep(m + 0.5, m - 0.25, x);
+      vec4  v = nodeAt(off, n, x);
+      float d = rw - v.x;
+      glow += v.y * ends * exp(-pow(abs(d) / (d < 0.0 ? wid.x : wid.y), 1.6));
+      float bw = a < 2 ? 0.0165 : (a < 5 ? 0.0105 : 0.0060);
+      float e = v.z * ends * exp(-d * d / (bw * bw));
+      if (e > best) { best = e; bd = d; bSp = v.z * ends; bPk = v.w * ends; bMain = a < 2 ? 1.0 : (a < 5 ? 0.55 : 0.9); }
     }
   }
-  // tło: delikatna poświata kosmosu
-  col += vec3(0.002, 0.002, 0.004);
-  if (tm > 0.5) col = 1.0 - exp(-col);
-  o = vec4(col, 1.0);
+  // poprzeczkę i zgrubienie robi model 3D: tu wygaszamy środek
+  glow *= smoothstep(0.05, 0.11, r);
+  float band = best * smoothstep(0.47, 0.36, r) * smoothstep(0.06, 0.10, r);
+  float gaps = smoothstep(0.34, 0.60, fbm(p * 21.0 + 70.0, 4));
+  band *= mix(0.25 + 0.95 * gaps, 0.75 + 0.35 * gaps, step(0.95, bMain));
+  float wig = (fbm(p * 45.0 + 60.0, 5) - 0.5) * 0.020;
+  float ld  = bd + 0.002 - wig;
+  float brk = smoothstep(0.36, 0.58, fbm(p * 38.0 + 80.0, 4));
+  float fil = smoothstep(0.50, 0.85, ridged(p * 105.0 + w2 * 2.0, oct));
+  float lane = exp(-ld * ld / 9.0e-6) * brk;
+  float tau = min(bSp, 1.1) * (1.0 * lane + 0.6 * fil * exp(-ld * ld / 6.0e-5) * (0.3 + brk)) * bMain;
+  tau *= smoothstep(0.06, 0.10, r);
+  o = vec4(clamp(glow / 4.0, 0.0, 1.0), clamp(band, 0.0, 1.0), clamp(tau / 2.0, 0.0, 1.0), clamp(bPk / 2.0, 0.0, 1.0));
 }
 </script>
 <script id="toneFS" type="x-shader">#version 300 es
@@ -425,8 +338,8 @@ void main(){
     s1 += l; s2 += l * l; }
   // średnia z tej samej siatki (najwyższy poziom mipmapy tekstury o dowolnym rozmiarze nie jest dokładną średnią)
   float avg = max(s1 / 4096.0, 1e-4);
-  float ea = clamp(0.32 / avg, 0.04, 1.2), em = 1.6 / max(s2 / max(s1, 1e-6), 1e-4);
-  float e = ea * min(1.0, pow(em / ea, 0.75));
+  float ea = clamp(0.32 / avg, 0.04, 0.9), em = 0.9 / max(s2 / max(s1, 1e-6), 1e-4);
+  float e = ea * min(1.0, pow(em / ea, 0.9));
   float p = texelFetch(prev, ivec2(0), 0).r;
   o = vec4(k >= 1.0 || p <= 0.0 ? e : exp(mix(log(p), log(e), k)), 0, 0, 1);
 }
@@ -471,7 +384,7 @@ function prog(vs,fs){const p=gl.createProgram();gl.attachShader(p,sh(gl.VERTEX_S
  if(!gl.getProgramParameter(p,gl.LINK_STATUS))fail('Błąd linkowania: '+gl.getProgramInfoLog(p));
  const u={};const n=gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS);for(let i=0;i<n;i++){const k=gl.getActiveUniform(p,i).name;u[k]=gl.getUniformLocation(p,k);}p.u=u;return p;}
 const $=id=>document.getElementById(id).textContent;
-const pVol=prog(VS,$('volFS')),pTone=prog(VS,$('toneFS')),pStar=prog($('starVS'),$('starFS')),pExp=prog(VS,$('expFS'));
+const pVol=prog(VS,$('volFS')),pTone=prog(VS,$('toneFS')),pStar=prog($('starVS'),$('starFS')),pExp=prog(VS,$('expFS')),pBake=prog(VS,$('bakeFS'));
 // pełnoekranowy trójkąt
 const vaoQ=gl.createVertexArray();gl.bindVertexArray(vaoQ);
 const qb=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,qb);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
@@ -481,68 +394,55 @@ gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);
 let seed=12345;const rnd=()=>{seed=(seed*1664525+1013904223)>>>0;return seed/4294967296;};
 const gauss=()=>{let u=rnd()||1e-9,v=rnd();return Math.sqrt(-2*Math.log(u))*Math.cos(6.2831853*v);};
 // ten sam model co w shaderze (jednostki mapy, 1 kpc = 0.0327)
-const KPC=0.0327,BAR=[-0.6589,0.7522],Rk=r=>r/KPC;
+const KPC=0.0327,BARD=[0.7418,-0.6706],Rk=r=>r/KPC;
 const hOld=r=>KPC*0.34*Math.exp(Math.max(Rk(r)-8,0)/14),hYoung=r=>KPC*Math.min(0.09*Math.exp(Math.max(Rk(r)-8,0)/3.5),0.6);
-const hThickD=r=>KPC*1.0*Math.exp(Math.max(Rk(r)-8,0)/7.7),fThick=r=>Math.min(Math.max(0.12*Math.exp(-(Rk(r)-8)*(1/2-1/2.6)),0),0.35);
-const barXY=(x,z)=>[x*BAR[0]+z*BAR[1],-x*BAR[1]+z*BAR[0]];
-const fBulge=(x,z)=>{const b=barXY(x,z);return Math.exp(-(b[0]*b[0]/0.075**2+b[1]*b[1]/0.045**2));};
+const hThickD=r=>KPC*1.0*Math.exp(Math.max(Rk(r)-8,0)/7.7),fThick=r=>Math.min(Math.max(0.10*Math.exp(-(Rk(r)-8)*(1/2-1/2.6)),0),0.2);
 const warpY=(x,z,amp)=>{const R=Rk(Math.hypot(x,z)),u=Math.max(R-10.7,0)/9.3;return amp*KPC*0.36*u*u*Math.cos(Math.atan2(z,x));};
 
-let mapTex=null,vaoS=null,nS=0,vaoB=null,nB=0;
-const img=new Image();
-img.onload=()=>{
- mapTex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,mapTex);
- gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,true);
- gl.texImage2D(gl.TEXTURE_2D,0,gl.RGB8,gl.RGB,gl.UNSIGNED_BYTE,img);
- gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false);
- gl.generateMipmap(gl.TEXTURE_2D);
- gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
- gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
- const ext=gl.getExtension('EXT_texture_filter_anisotropic');if(ext)gl.texParameterf(gl.TEXTURE_2D,ext.TEXTURE_MAX_ANISOTROPY_EXT,8);
- imgOK=true;ready();
-};
-img.onerror=()=>fail('Nie udało się wczytać tekstury galaktyki. Odśwież stronę.');
-let bTex=null,imgOK=false;
-function ready(){if(!(imgOK&&bTex))return;buildStars();msg.style.display='none';requestAnimationFrame(loop);}
-fetch('map.f32').then(r=>{if(!r.ok)throw new Error(r.status);return r.arrayBuffer();}).then(b=>{
- bTex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,bTex);gl.pixelStorei(gl.UNPACK_ALIGNMENT,1);
- gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA32F,576,289,0,gl.RGBA,gl.FLOAT,new Float32Array(b));
- for(const p of [gl.TEXTURE_MIN_FILTER,gl.TEXTURE_MAG_FILTER])gl.texParameteri(gl.TEXTURE_2D,p,gl.NEAREST);
- for(const p of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T])gl.texParameteri(gl.TEXTURE_2D,p,gl.CLAMP_TO_EDGE);ready();
-}).catch(e=>fail('Nie udało się wczytać mapy galaktyki ('+e.message+'). Odśwież stronę.'));
-img.src='galaxy.jpg';
+let vaoS=null,nS=0,vaoB=null,nB=0;
+// --- szum 3D: losowa krata 64^3 (interpolowana trójliniowo w shaderze)
+const NZ=64,nzData=new Uint8Array(NZ*NZ*NZ);for(let i=0;i<nzData.length;i++)nzData[i]=rnd()*256|0;
+const nzTex=gl.createTexture();gl.bindTexture(gl.TEXTURE_3D,nzTex);gl.pixelStorei(gl.UNPACK_ALIGNMENT,1);
+gl.texImage3D(gl.TEXTURE_3D,0,gl.R8,NZ,NZ,NZ,0,gl.RED,gl.UNSIGNED_BYTE,nzData);
+for(const p of [gl.TEXTURE_MIN_FILTER,gl.TEXTURE_MAG_FILTER])gl.texParameteri(gl.TEXTURE_3D,p,gl.LINEAR);
+for(const p of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T,gl.TEXTURE_WRAP_R])gl.texParameteri(gl.TEXTURE_3D,p,gl.REPEAT);
+// --- pole ramion spiralnych: liczone raz na GPU z parametrycznego opisu ramion
+const FS=1024,fldTex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,fldTex);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,FS,FS,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
+{const f=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,f);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,fldTex,0);
+ gl.viewport(0,0,FS,FS);gl.useProgram(pBake);gl.bindVertexArray(vaoQ);gl.drawArrays(gl.TRIANGLES,0,3);
+ var fldPx=new Uint8Array(FS*FS*4);gl.readPixels(0,0,FS,FS,gl.RGBA,gl.UNSIGNED_BYTE,fldPx);gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.deleteFramebuffer(f);}
+gl.bindTexture(gl.TEXTURE_2D,fldTex);gl.generateMipmap(gl.TEXTURE_2D);
+gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+setTimeout(()=>{buildStars();msg.style.display='none';requestAnimationFrame(loop);},0);
 
 function buildStars(){
- // gwiazdy losowane proporcjonalnie do jasności mapy
- const M=512,c=document.createElement('canvas');c.width=c.height=M;const x=c.getContext('2d');x.drawImage(img,0,0,M,M);
- const d=x.getImageData(0,0,M,M).data;const W=new Float32Array(M*M);let s=0;
- const lin=v=>-Math.log(Math.max(1-Math.min(v/255,0.996),1e-4));
- for(let i=0;i<M*M;i++){const px=(i%M+0.5)/M*1.2-0.6,pz=(Math.floor(i/M)+0.5)/M*1.2-0.6,r=Math.hypot(px,pz);
-  const L=0.3*lin(d[4*i])+0.55*lin(d[4*i+1])+0.15*lin(d[4*i+2]);s+=r<0.58?Math.max(L-0.02,0):0;W[i]=s;}
+ // gwiazdy losowane z modelu: dysk (stare + młode w ramionach) oraz zgrubienie B/P
+ const M=512,W=new Float32Array(M*M),YG=new Float32Array(M*M);let s=0;
+ for(let j=0;j<M;j++)for(let i=0;i<M;i++){const k=4*((2*j)*FS+2*i);const g=fldPx[k]/255*4,b=fldPx[k+1]/255;
+  const w=g+2.5*b;YG[j*M+i]=w>0?2.5*b/w:0;s+=w;W[j*M+i]=s;}
  const N=(navigator.hardwareConcurrency||4)<=4||matchMedia('(pointer:coarse)').matches?160000:320000;
- const P=new Float32Array(N*4),C=new Float32Array(N*3);
+ const NBu=Math.floor(N*0.2);
+ const NG=150,P=new Float32Array((N+NG)*4),C=new Float32Array((N+NG)*3);
  for(let k=0;k<N;k++){
-  const t=rnd()*s;let lo=0,hi=M*M-1;while(lo<hi){const m=(lo+hi)>>1;if(W[m]<t)lo=m+1;else hi=m;}
-  const ix=lo%M,iy=Math.floor(lo/M);
-  const X=(ix+rnd())/M*1.2-0.6,Z=(iy+rnd())/M*1.2-0.6,r=Math.hypot(X,Z);
-  const R0=d[4*lo]/255,G0=d[4*lo+1]/255,B0=d[4*lo+2]/255,young=(B0>R0*1.05)||(R0>G0*1.25);
-  let Y;const pr=rnd(),fb=fBulge(X,Z);
-  if(pr<fb){const bx=barXY(X,Z)[0];const zc=Math.min(0.42*Math.abs(bx),0.65*KPC);const m=rnd();Y=m<0.5?gauss()*0.36*KPC:(m<0.75?zc:-zc)+gauss()*0.24*KPC;}
-  else if(rnd()<fThick(r))Y=gauss()*hThickD(r)+warpY(X,Z,1);
-  else if(young)Y=gauss()*hYoung(r)+warpY(X,Z,2.7);
-  else Y=gauss()*hOld(r)+warpY(X,Z,1);
-  // jasność: rozkład potęgowy
-  const br=Math.pow(rnd(),6)*8+0.15;
-  P.set([X,Y,Z,br],4*k);
-  const R=d[4*lo]/255,G=d[4*lo+1]/255,B=d[4*lo+2]/255;
-  const tmp=rnd();const sc=tmp<0.15?[0.75,0.85,1.0]:tmp<0.35?[1.0,0.85,0.65]:[1,1,1];
-  const n=Math.max(R,G,B,0.05);C.set([0.5*(R/n)*sc[0]+0.5*sc[0],0.5*(G/n)*sc[1]+0.5*sc[1],0.5*(B/n)*sc[2]+0.5*sc[2]],3*k);
+  let X,Y,Z,col;
+  if(k<NBu){ // zgrubienie: rdzeń + płaty X wzdłuż poprzeczki
+   const bx=gauss()*0.05,by=gauss()*0.024,yl=Math.min(0.6*Math.abs(bx),0.85*KPC),m=rnd();
+   Y=m<0.55?gauss()*0.55*KPC/1.414:(rnd()<0.5?yl:-yl)+gauss()*0.4*KPC/1.414;
+   X=bx*BARD[0]-by*BARD[1];Z=bx*BARD[1]+by*BARD[0];col=[1.0,0.82+0.1*rnd(),0.6+0.15*rnd()];
+  }else{
+   const t=rnd()*s;let lo=0,hi=M*M-1;while(lo<hi){const m=(lo+hi)>>1;if(W[m]<t)lo=m+1;else hi=m;}
+   const px=(lo%M+rnd())/M*1.2-0.6,py=(Math.floor(lo/M)+rnd())/M*1.2-0.6;X=px;Z=-py;const r=Math.hypot(X,Z);
+   if(rnd()<YG[lo]){Y=gauss()*hYoung(r)/1.414+warpY(X,Z,2.7);const w=rnd();col=w<0.7?[0.72,0.84,1.0]:[1,0.97,0.95];}
+   else if(rnd()<fThick(r)){Y=gauss()*hThickD(r)/1.414+warpY(X,Z,1);col=[1,0.86,0.68];}
+   else{Y=gauss()*hOld(r)/1.414+warpY(X,Z,1);const w=rnd();col=w<0.5?[1,0.93,0.82]:w<0.8?[1,0.98,0.95]:[1,0.8,0.62];}
+  }
+  P.set([X,Y,Z,Math.pow(rnd(),6)*8+0.15],4*k);C.set(col,3*k);
  }
  // gromady kuliste (~150, gęstość ~ r^-3.5)
- const NG=150,PG=new Float32Array((N+NG)*4),CG=new Float32Array((N+NG)*3);PG.set(P);CG.set(C);
  for(let k=0;k<NG;k++){const rr=Math.min(0.045*Math.pow(rnd()||1e-3,-2),2.5);let a=gauss(),b=gauss(),c2=gauss();const l=Math.hypot(a,b,c2)||1;
-  PG.set([a/l*rr,b/l*rr*0.85,c2/l*rr,900+rnd()*2500],4*(N+k));CG.set([1.0,0.88,0.7],3*(N+k));}
- vaoS=mkPts(PG,CG);nS=N+NG;
+  P.set([a/l*rr,b/l*rr*0.85,c2/l*rr,900+rnd()*2500],4*(N+k));C.set([1.0,0.88,0.7],3*(N+k));}
+ vaoS=mkPts(P,C);nS=N+NG;
  // tło nieba
  const NB=6000,PB=new Float32Array(NB*4),CB=new Float32Array(NB*3);
  for(let k=0;k<NB;k++){let a=gauss(),b=gauss(),c2=gauss();const l=Math.hypot(a,b,c2)||1;PB.set([a/l,b/l,c2/l,Math.pow(rnd(),5)*0.35+0.02],4*k);const w=rnd();CB.set(w<0.3?[0.8,0.88,1]:w<0.6?[1,0.9,0.75]:[1,1,1],3*k);}
@@ -629,9 +529,9 @@ function loop(now){
  // wolumen
  const useF=ensureFBO(rw,rh);
  gl.bindFramebuffer(gl.FRAMEBUFFER,useF?fbo:null);gl.viewport(0,0,useF?rw:W,useF?rh:H);gl.disable(gl.BLEND);
- gl.useProgram(pVol);gl.bindVertexArray(vaoQ);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,mapTex);
- gl.uniform1i(pVol.u.map,0);gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,bTex);gl.uniform1i(pVol.u.bmap,1);gl.activeTexture(gl.TEXTURE0);gl.uniform2f(pVol.u.res,useF?rw:W,useF?rh:H);gl.uniform3fv(pVol.u.cp,B.p);gl.uniform3fv(pVol.u.cf,B.f);gl.uniform3fv(pVol.u.cr,B.r);gl.uniform3fv(pVol.u.cu,B.u);
- gl.uniform1f(pVol.u.fy,fy);gl.uniform1f(pVol.u.time,(now-t0)/1000);gl.uniform1f(pVol.u.tm,useF?0:1);gl.uniform1f(pVol.u.BULGE_GAIN,window.BG||12.0);
+ gl.useProgram(pVol);gl.bindVertexArray(vaoQ);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,fldTex);
+ gl.uniform1i(pVol.u.fld,0);gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_3D,nzTex);gl.uniform1i(pVol.u.nz,1);gl.activeTexture(gl.TEXTURE0);gl.uniform2f(pVol.u.res,useF?rw:W,useF?rh:H);gl.uniform3fv(pVol.u.cp,B.p);gl.uniform3fv(pVol.u.cf,B.f);gl.uniform3fv(pVol.u.cr,B.r);gl.uniform3fv(pVol.u.cu,B.u);
+ gl.uniform1f(pVol.u.fy,fy);gl.uniform1f(pVol.u.time,(now-t0)/1000);gl.uniform1f(pVol.u.tm,useF?0:1);gl.uniform1f(pVol.u.BULGE_GAIN,window.BG||1.0);
  gl.drawArrays(gl.TRIANGLES,0,3);
  // gwiazdy
  const view=[B.r[0],B.u[0],-B.f[0],0, B.r[1],B.u[1],-B.f[1],0, B.r[2],B.u[2],-B.f[2],0,

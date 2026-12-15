@@ -1,0 +1,591 @@
+<!DOCTYPE html>
+<html lang="pl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Droga Mleczna 3D</title>
+<style>html,body{margin:0;height:100%;background:#000;overflow:hidden;touch-action:none}canvas{width:100vw;height:100vh;display:block;outline:none;cursor:grab}
+#hud{position:fixed;left:10px;bottom:10px;color:#9ab4ff;font:13px system-ui,sans-serif;opacity:.75;pointer-events:none;text-shadow:0 0 4px #000;line-height:1.45}
+#msg{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;color:#9ab4ff;font:15px system-ui,sans-serif;text-align:center;padding:20px;pointer-events:none}
+#pad{position:fixed;right:12px;bottom:12px;display:none;grid-template-columns:repeat(3,52px);gap:6px}
+#pad button{height:52px;border-radius:12px;border:1px solid #fff3;background:#ffffff14;color:#cfe;font:600 16px system-ui;-webkit-user-select:none;user-select:none}
+#pad button:active{background:#ffffff33}
+@media (pointer:coarse){#pad{display:grid}#hud{font-size:10px;right:200px}}</style></head>
+<body><canvas id="c" tabindex="0"></canvas>
+<div id="hud">Przeciągnij = obrót · kółko = bliżej/dalej · prawy przycisk = przesuwanie<br>WSAD = lot · Q/E = dół/góra · Shift = szybciej · 1 = widok ogólny · 2 = okolice Słońca · R = reset<br>Na podstawie ilustracji: Pablo Carlos Budassi, CC BY 4.0 (zmienione)</div>
+<div id="msg">Ładowanie…</div>
+<div id="pad"><button data-k="81">↓</button><button data-k="87">▲</button><button data-k="69">↑</button><button data-k="65">◀</button><button data-k="83">▼</button><button data-k="68">▶</button></div>
+<script id="volFS" type="x-shader">#version 300 es
+precision highp float;
+uniform sampler2D map;
+uniform vec2 res;
+uniform vec3 cp, cf, cr, cu;
+uniform float fy, time, tm;
+uniform sampler2D bmap;
+float pxa;
+#define iChannel1 bmap
+// ===== funkcje z wersji 2D (detal proceduralny) =====
+// ===================== IMAGE =====================
+// Droga Mleczna – widok "face-on" (z bieguna galaktyki)
+// iChannel0 = Buffer A (kamera), iChannel1 = Buffer B (mapa galaktyki)
+//
+// Na podstawie ilustracji Drogi Mlecznej: Pablo Carlos Budassi, CC BY 4.0
+// https://commons.wikimedia.org/wiki/File:Milky_Way_and_close_satellites_top_view_ENG.png
+// (zmiany: odczytana, skompresowana mapa + detal proceduralny)
+//
+// Sterowanie: W/S/A/D – przesuwanie, Q – przybliż, E – oddal,
+//             Shift – szybciej, R – reset
+
+#define PI 3.14159265
+
+const float S_DUST  = 0.28;   // dwa łuki pyłu w poprzeczce (0 = brak)
+const float WARP    = 3.2;    // postrzępienie krawędzi (w komórkach mapy)
+const float STAR_BG = 0.10;   // przyciemnienie tła pod gwiazdami
+const float ST_PROB = 0.75;   // zagęszczenie drobnych gwiazd w ramionach
+const float ST_GAIN = 0.9;    // ich jasność
+
+// ---------------------------------------------------------------- noise
+float hash12(vec2 p)
+{
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+vec2 hash22(vec2 p)
+{
+    vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.xx + p3.yz) * p3.zy);
+}
+float vnoise(vec2 p)
+{
+    vec2 i = floor(p), f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash12(i),               hash12(i + vec2(1, 0)), u.x),
+               mix(hash12(i + vec2(0, 1)), hash12(i + vec2(1, 1)), u.x), u.y);
+}
+const mat2 M2 = mat2(1.6, 1.2, -1.2, 1.6);
+float fbm(vec2 p, int oct)
+{
+    float s = 0.0, a = 0.5, n = 0.0;
+    for (int i = 0; i < 12; i++) {
+        if (i >= oct) break;
+        s += a * vnoise(p); n += a;
+        p = M2 * p + 17.3; a *= 0.5;
+    }
+    return s / n;
+}
+// grzbietowy fbm – włókna pyłu
+float ridged(vec2 p, int oct)
+{
+    float s = 0.0, a = 0.5, n = 0.0;
+    for (int i = 0; i < 12; i++) {
+        if (i >= oct) break;
+        float v = 1.0 - abs(2.0 * vnoise(p) - 1.0);
+        s += a * v * v; n += a;
+        p = M2 * p + 31.7; a *= 0.5;
+    }
+    return s / n;
+}
+vec2 rotv(vec2 p, float a) { float c = cos(a), s = sin(a); return vec2(c*p.x - s*p.y, s*p.x + c*p.y); }
+
+// kropki (gwiazdy / obszary HII) – siatka z losowym punktem w komórce
+// zwraca jasność, rozmiar w pikselach stały
+float dots(vec2 p, float scale, float prob, float px, float sizePx, float seed, out float rnd)
+{
+    vec2 q = p * scale;
+    vec2 id = floor(q);
+    float best = 0.0; rnd = 0.0;
+    for (int j = -1; j <= 1; j++)
+    for (int i = -1; i <= 1; i++) {
+        vec2 c  = id + vec2(i, j);
+        vec2 h  = hash22(c + seed);
+        float h2 = hash12(c * 1.37 + seed * 3.1);
+        if (h2 > prob) continue;
+        vec2 o  = c + 0.15 + 0.7 * h;
+        float d = length(q - o) / scale / px;            // w pikselach
+        float sz = sizePx * (0.6 + 0.8 * fract(h2 * 91.7));
+        float v = exp(-d * d / (sz * sz));
+        if (v > best) { best = v; rnd = fract(h2 * 53.1); }
+    }
+    return best;
+}
+
+
+
+// kaskada multiplikatywna: detal fraktalny poniżej skali głównej struktury.
+// Oktawy dochodzą stopniowo, gdy ich szczegóły mają już kilka pikseli -> nieskończone przybliżanie.
+// ridge = 1 -> włókniste filamenty (pył), 0 -> miękkie kłęby (światło)
+float cascade(vec2 p, float px, float f0, float amp, float seed, float ridge)
+{
+    float m = 1.0, f = f0;
+    vec2 q = rotv(p, 0.5 + seed) * f0 + seed;
+    for (int i = 0; i < 16; i++) {
+        float vis = smoothstep(4.0, 12.0, 1.0 / (f * px));
+        if (vis <= 0.0) break;
+        float n = vnoise(q);
+        float rd = 1.0 - abs(2.0 * n - 1.0);
+        float v = mix(2.0 * n - 1.0, 2.2 * rd * rd - 0.9, ridge);
+        m *= 1.0 + amp * vis * v;
+        q = M2 * q + 13.7;
+        f *= 2.0;
+    }
+    return m;
+}
+
+// warstwy gwiazd: kolejne, coraz gęstsze siatki odsłaniane przy zbliżaniu
+// dens – jasność, prob – ułamek zajętych komórek, warm – 0: niebiesko-białe, 1: kremowe
+vec3 starLayers(vec2 p, float px, float prob, float warm)
+{
+    vec3 c = vec3(0.0);
+    float sc = 125.0;
+    for (int L = 0; L < 10; L++) {
+        float vis = smoothstep(2.0, 5.0, 1.0 / (sc * px));
+        if (vis <= 0.0) break;
+        vec2 q = p * sc + 7.7 * float(L);
+        vec2 id = floor(q);
+        float h = hash12(id + 17.0 * float(L));
+        if (h < prob) {
+            float k  = h / prob;
+            vec2  o  = id + 0.2 + 0.6 * hash22(id + 3.1 * float(L) + 0.5);
+            float b  = pow(fract(k * 71.3), 4.0);               // rozkład potęgowy jasności
+            float sz = 0.65 + 0.75 * b;                         // w pikselach
+            float d  = length(q - o) / sc / px;
+            float t  = fract(k * 13.7);
+            vec3 tint = t < 0.45 ? vec3(0.72, 0.86, 1.0) : (t < 0.85 ? vec3(1.0, 0.97, 0.95) : vec3(1.0, 0.70, 0.66));
+            tint = mix(tint, vec3(1.0, 0.88, 0.66), warm);
+            c += tint * exp(-d * d / (sz * sz)) * (0.35 + 2.2 * b) * vis;
+        }
+        sc *= 2.3;
+    }
+    return c;
+}
+
+// ---------------------------------------------------------------- mapa z Buffer B
+float yAt(ivec2 c)                          // jasność, siatka 576x576
+{
+    c = clamp(c, 0, 575);
+    return texelFetch(iChannel1, c >> 1, 0)[(c.x & 1) + 2 * (c.y & 1)] - 2.0;
+}
+vec4 cAt(ivec2 c) { return texelFetch(iChannel1, clamp(c, 0, 287) + ivec2(288, 0), 0); }
+
+vec4 cubic(float f) { return vec4(f*(-0.5+f*(1.0-0.5*f)), 1.0+f*f*(-2.5+1.5*f), f*(0.5+f*(2.0-1.5*f)), f*f*(-0.5+0.5*f)); }
+float lumaMap(vec2 q)                       // Catmull-Rom: ostra interpolacja bez kratki
+{
+    q -= 0.5;
+    vec2 f = fract(q); ivec2 i = ivec2(floor(q));
+    vec4 wx = cubic(f.x), wy = cubic(f.y);
+    float s = 0.0;
+    for (int y = 0; y < 4; y++)
+        s += wy[y] * dot(wx, vec4(yAt(i + ivec2(-1, y-1)), yAt(i + ivec2(0, y-1)), yAt(i + ivec2(1, y-1)), yAt(i + ivec2(2, y-1))));
+    return s;
+}
+vec3 chromaMap(vec2 q)                      // barwa + gęstość gwiazd, dwuliniowo
+{
+    q = q * 0.5 - 0.5;
+    vec2 f = fract(q); ivec2 i = ivec2(floor(q));
+    return mix(mix(cAt(i).xyz, cAt(i + ivec2(1, 0)).xyz, f.x),
+               mix(cAt(i + ivec2(0, 1)).xyz, cAt(i + ivec2(1, 1)).xyz, f.x), f.y);
+}
+
+vec3 galaxy(vec2 p, float px, int oct)
+{
+    if (max(abs(p.x), abs(p.y)) > 0.598) return vec3(0.0);
+    float r = length(p);
+    vec2  q = (p + 0.6) / 1.2 * 576.0;
+    float deep = smoothstep(1.6e-4, 1.0e-5, px);              // 0: cała galaktyka, 1: głębokie zbliżenie
+
+    float near = smoothstep(7.0e-4, 1.6e-4, px);              // detal proceduralny narasta przy zbliżaniu
+
+    // szum odkształca mapę poniżej jej rozdzielczości -> postrzępione krawędzie zamiast rozmycia
+    float n1 = fbm(rotv(p, 0.6) * 150.0 + 4.1, oct);
+    float n2 = fbm(rotv(p, 1.9) * 150.0 + 31.0, oct);
+    float n3 = fbm(rotv(p, 0.3) * 330.0 + 11.0, oct);
+    vec2 qw = q + (vec2(n1, n2) - 0.5) * WARP * mix(0.4, 0.75, near);
+    vec3 m = vec3(lumaMap(qw), 0.0, 0.0);
+    vec3 ch = chromaMap(qw); m.yz = ch.xy;
+    float dens = clamp(ch.z, 0.0, 1.0);
+
+    ivec2 iq = ivec2(q);
+    float low = 0.25 * (yAt(iq + ivec2(9, 4)) + yAt(iq - ivec2(9, 4)) + yAt(iq + ivec2(-4, 9)) + yAt(iq + ivec2(4, -9)));
+    float rel  = m.x - low;                                   // >0 zgęstek, <0 pas pyłu
+    float bar  = smoothstep(0.02, 0.08, -m.y) * smoothstep(0.17, 0.12, r);
+    float pink = smoothstep(0.035, 0.11, m.z + 0.35 * min(m.y, 0.0) + 0.02) * (1.0 - bar) * smoothstep(0.02, 0.06, m.z);
+    float act  = clamp(dens * 1.6 + abs(rel) * 5.0 + pink * 0.5, 0.0, 1.0);   // ile się tu dzieje
+
+    m.x += rel * 0.24 * (1.0 - bar) * smoothstep(0.012, 0.06, abs(rel));   // lekkie wyostrzenie
+
+    // jasność + barwa -> RGB -> przestrzeń addytywna
+    float Y = m.x; vec2 C = m.yz * mix(1.16, 1.0, bar);
+    vec3 rgb = vec3(Y + C.y, 0.0, Y + C.x);
+    rgb.g = (Y - 0.3 * rgb.r - 0.2 * rgb.b) / 0.5;
+    vec3 col = -log(1.0 - clamp(rgb, 0.0, 0.985));
+
+    // ---- drobny detal
+    float cL = cascade(p, px, 420.0, 0.16, 5.0, 0.0);
+    float g  = (n3 - 0.5) * 1.5 + (n1 - 0.5) * 0.7;
+    col *= 1.0 - STAR_BG * dens;                              // miejsce na światło gwiazd dodawanych niżej
+    col *= max(1.0 + g * (0.08 + 0.75 * act) * mix(0.28, 0.42, near) * (1.0 - 0.85 * bar), 0.15) * mix(1.0, cL, 1.0 - 0.5 * bar);
+
+    // włókna pyłu tam, gdzie mapa jest ciemniejsza od otoczenia
+    float dusty = smoothstep(0.004, 0.05, -rel) * smoothstep(0.05, 0.2, low) * smoothstep(0.012, 0.045, m.z) * mix(0.45, 1.0, near);
+    float tau = 0.0;
+    if (dusty > 0.01) {
+        float fil = smoothstep(0.45, 0.85, ridged(p * 120.0 + vec2(n2, n1) * 2.0, oct));
+        tau = dusty * (fil * 0.50 - 0.08) * mix(1.0, 0.45, bar) * cascade(p, px, 420.0, 0.40, 1.0, 0.30);
+    }
+    if (deep > 0.0) {                                         // przy zbliżeniu poświata rozpada się na obłoki
+        float dd = smoothstep(0.60, 2.60, cascade(p, px, 500.0, 0.34, 2.0, 0.22));
+        tau += deep * dd * 1.4 * (1.0 - 0.6 * bar);
+        col *= 1.0 - 0.30 * deep;
+    }
+    if (r < 0.1) {                                            // dwa cienkie łuki pyłu w poprzeczce
+        float tw = 7.2e-4 / (r * r + 1e-6);
+        float da = atan(p.y, p.x) - 0.72 + tw + (n1 - 0.5) * 0.10;
+        da -= PI * floor(da / PI + 0.5);
+        float ds = r * da / sqrt(1.0 + 4.0 * tw * tw);
+        tau += S_DUST * exp(-ds * ds / 7.0e-7) * smoothstep(0.016, 0.022, r) * smoothstep(0.088, 0.070, r) * smoothstep(0.25, 0.65, n3);
+    }
+    col *= exp(-tau * vec3(0.70, 1.05, 1.18));
+
+    // mgławice HII: jaśniejsze, ziarniste wnętrza
+    col += vec3(0.75, 0.22, 0.36) * pink * smoothstep(0.50, 0.75, 0.5 * n3 + 0.5 * n1 + 0.05) * mix(0.25, 0.8, near);
+
+    // ---- drobne gwiazdy wg zmierzonej gęstości
+    float glow = clamp(m.x * 1.3, 0.0, 1.0);
+    float prob = clamp(0.06 * glow + ST_PROB * sqrt(dens) * (0.55 + 0.9 * n3) + 0.12 * bar + (0.22 * near + 0.25 * deep) * glow, 0.0, 0.85);
+    vec3 st = starLayers(p, px, prob, clamp(bar, 0.0, 1.0));
+    st = mix(st, st.r * vec3(1.0, 0.62, 0.72), pink * 0.7);
+    col += st * (0.16 + ST_GAIN * dens + 0.25 * bar + 0.8 * deep) * (1.0 + 0.9 * near * (1.0 - deep)) * exp(-max(tau, 0.0) * 0.4);
+
+    // ---- duże gwiazdy i gromady kuliste na prawdziwych pozycjach
+    vec4 s = texelFetch(iChannel1, ivec2(int(cAt(ivec2(q * 0.5)).w + 0.5) - 1, 288), 0);
+    float d  = length(p - s.xy) / px;
+    float sz = clamp(0.0017 / px, 1.0, 4.5) * (0.45 + 0.8 * s.z);
+    vec3 tint = mix(vec3(0.95, 0.98, 1.0), vec3(1.0, 0.72, 0.34), smoothstep(0.1, 0.9, s.w - 1.0));
+    col += tint * (exp(-d * d / (sz * sz)) * (0.35 + 2.6 * s.z) + 0.10 * s.z * exp(-d / (sz * 2.2)));
+    return col;
+}
+
+
+// ===== koniec funkcji 2D =====
+out vec4 o;
+const float HALF = 0.6;     // mapa obejmuje [-0.6,0.6]^2
+const float YB = 0.14;      // grubość obszaru liczenia (|y|<YB)
+
+vec3 lin(vec3 c){ return -log(max(1.0 - min(c, vec3(0.996)), 1e-4)); }
+float lum(vec3 c){ return dot(c, vec3(0.3, 0.55, 0.15)); }
+float hThick(float r){ return 0.0065 + 0.006 * r + 0.05 * exp(-r * r / (0.08 * 0.08)); }
+float erfA(float x){ float s = sign(x); x = abs(x); float t = 1.0 / (1.0 + 0.47047 * x);
+  return s * (1.0 - t * (0.3480242 + t * (-0.0958798 + t * 0.7478556)) * exp(-x * x)); }
+float h3(vec3 p){ p = fract(p * 0.1031); p += dot(p, p.zyx + 31.32); return fract((p.x + p.y) * p.z); }
+float vn(vec3 x){ vec3 i = floor(x), f = fract(x); f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(mix(h3(i), h3(i + vec3(1,0,0)), f.x), mix(h3(i + vec3(0,1,0)), h3(i + vec3(1,1,0)), f.x), f.y),
+             mix(mix(h3(i + vec3(0,0,1)), h3(i + vec3(1,0,1)), f.x), mix(h3(i + vec3(0,1,1)), h3(i + vec3(1,1,1)), f.x), f.y), f.z); }
+float hash(vec2 p){ p = fract(p * vec2(443.897, 441.423)); p += dot(p, p.yx + 19.19); return fract((p.x + p.y) * p.x); }
+
+void main(){
+  vec2 uv = (2.0 * gl_FragCoord.xy - res) / res.y;
+  vec3 rd = normalize(cf + (uv.x * fy) * cr + (uv.y * fy) * cu);
+  vec3 ro = cp;
+  pxa = 2.0 * fy / res.y;
+  // przecięcie z płytą |y|<YB
+  float t0 = 0.0, t1 = 1e9;
+  if (abs(rd.y) > 1e-6) {
+    float a = (-YB - ro.y) / rd.y, b = (YB - ro.y) / rd.y;
+    t0 = max(t0, min(a, b)); t1 = min(t1, max(a, b));
+  } else if (abs(ro.y) > YB) t1 = -1.0;
+  // przecięcie z walcem r<0.62
+  float R = 0.62;
+  float A = dot(rd.xz, rd.xz), B = dot(ro.xz, rd.xz), C = dot(ro.xz, ro.xz) - R * R;
+  float D = B * B - A * C;
+  if (D < 0.0 || A < 1e-9) { if (C > 0.0) t1 = -1.0; }
+  else { float s = sqrt(D); t0 = max(t0, (-B - s) / A); t1 = min(t1, (-B + s) / A); }
+  vec3 col = vec3(0.0);
+  if (t1 > t0) {
+    const int N = 90;
+    float a = max(t0, 0.0004), b = max(t1, a * 1.001);
+    float la = log(a), lb = log(b);
+    float jit = hash(gl_FragCoord.xy + fract(time) * 17.0);
+    vec3 T = vec3(1.0);
+    float tp = a;
+    // detal 2D w punkcie przecięcia promienia z płaszczyzną dysku
+    vec3 ratio = vec3(1.0); vec2 pcx = vec2(1e9);
+    float tc = abs(rd.y) > 1e-4 ? -ro.y / rd.y : -1.0;
+    if (tc > a && tc < b) {
+      vec3 pc = ro + rd * tc; pcx = pc.xz;
+      float pxc = max(tc * pxa / sqrt(max(abs(rd.y), 0.02)), 1e-7);
+      int oct = clamp(3 + int(log(1.0 / (pxc * 970.0)) * 1.6), 3, 12);
+      vec3 g = galaxy(vec2(pc.x, -pc.z), pxc, oct);
+      float lc0 = clamp(log2(pxc * 2048.0 / (2.0 * HALF)), 0.0, 8.0);
+      vec3 e0 = lin(textureLod(map, vec2(0.5 + pc.x / (2.0 * HALF), 0.5 - pc.z / (2.0 * HALF)), lc0).rgb);
+      ratio = clamp((g + 0.003) / (e0 + 0.003), 0.0, 8.0);
+      // wewnątrz dysku nie ma „podłogi”: detal 2D tylko gdy patrzymy z zewnątrz warstwy
+      float hc = hThick(length(ro.xz));
+      ratio = mix(vec3(1.0), ratio, smoothstep(1.0 * hc, 3.0 * hc, abs(ro.y)));
+    }
+    for (int i = 1; i <= N; i++) {
+      float tn = exp(mix(la, lb, (float(i) - 1.0 + jit) / float(N)));
+      if (i == N) tn = b;
+      float dt = tn - tp;
+      vec3 p0 = ro + rd * tp, p1 = ro + rd * tn;
+      vec3 pm = 0.5 * (p0 + p1);
+      // próbka mapy tam, gdzie odcinek jest najbliżej płaszczyzny dysku
+      float ts = (p0.y * p1.y < 0.0) ? tp + dt * (p0.y / (p0.y - p1.y)) : (abs(p0.y) < abs(p1.y) ? tp : tn);
+      vec3 ps = ro + rd * ts;
+      float r = length(ps.xz);
+      vec2 mu = vec2(0.5 + ps.x / (2.0 * HALF), 0.5 - ps.z / (2.0 * HALF));
+      float lod = clamp(log2(max(ts * pxa / sqrt(max(abs(rd.y), 0.05)), 1e-7) * 2048.0 / (2.0 * HALF)), 0.0, 8.0);
+      { float hh = hThick(length(ps.xz)); lod = min(lod + 3.0 * smoothstep(0.2, 1.5, abs(ps.y) / hh), 9.0); }
+      vec3 c  = textureLod(map, mu, lod).rgb;
+      vec3 cm = textureLod(map, mu, lod + 3.0).rgb;
+      float mask = 1.0 - smoothstep(0.53, 0.6, r);
+      vec3 E = lin(c) * mask;
+      { vec2 dd = ps.xz - pcx; float hh = hThick(r); E *= mix(vec3(1.0), ratio, exp(-dot(dd, dd) / (4.0 * hh * hh))); }
+      // całka profilu pionowego (gauss) na odcinku: dokładnie przez erf
+      float h = hThick(r), hn = 0.0065 + 0.006 * r, hd = hn * 0.55;
+      // pofalowanie płaszczyzny dysku i grudkowatość 3D (rozbija pionowe kolumny)
+      float ym = (vn(vec3(ps.xz * 35.0, 1.7)) - 0.5) * 1.2 * h + (vn(vec3(ps.xz * 140.0, 5.3)) - 0.5) * 0.6 * h;
+      vec3 q = vec3(ps.x, ps.y * 3.0, ps.z);
+      float fade = 1.0 - smoothstep(0.0, 0.004, ts * pxa * 20.0);   // szczegół tylko z bliska
+      float n1 = vn(q * 260.0) * 0.65 + vn(q * 700.0) * 0.35;
+      float n2 = vn(q * 330.0 + 7.0) * 0.6 + vn(q * 900.0 + 3.0) * 0.4;
+      float clump = mix(1.0, 0.45 + 1.1 * n1, fade);
+      float dclump = mix(1.0, smoothstep(0.25, 0.85, n2) * 2.2, fade);
+      float y0 = p0.y - ym, y1 = p1.y - ym, dy = y1 - y0;
+      float pyd = ps.y - ym;
+      float w, wn, wd;
+      if (abs(dy) > 1e-5 * h) {
+        w  = (erfA(y1 / h)  - erfA(y0 / h))  / (2.0 * dy) * dt;
+        wn = (erfA(y1 / hn) - erfA(y0 / hn)) / (2.0 * dy) * dt;
+        wd = (erfA(y1 / hd) - erfA(y0 / hd)) / (2.0 * dy) * dt;
+      } else {
+        w  = exp(-pyd * pyd / (h * h))   / (1.7725 * h)  * dt;
+        wn = exp(-pyd * pyd / (hn * hn)) / (1.7725 * hn) * dt;
+        wd = exp(-pyd * pyd / (hd * hd)) / (1.7725 * hd) * dt;
+      }
+      // pył: ciemniejsze od otoczenia pasma
+      float lc = lum(lin(c)), lm = lum(lin(cm));
+      float dust = clamp((lm - lc) / max(lm, 1e-3) * 1.6, 0.0, 1.0) * mask;
+      float tau = (dust * 0.9 + 0.22 * lm * mask) * wd * dclump;
+      E *= clump;
+      vec3 tr = exp(-tau * vec3(1.0, 1.25, 1.6));
+      vec3 Es = lin(textureLod(map, mu, lod + 4.0).rgb) * mask;
+      vec3 em = max(Es * w * (1.0 + 0.6 * exp(-r * r / (0.08 * 0.08))) + (E - Es) * wn, 0.0);
+      col += T * em * (tr + 1.0) * 0.5;
+      T *= tr;
+      tp = tn;
+      if (max(T.r, max(T.g, T.b)) < 0.01) break;
+    }
+  }
+  // tło: delikatna poświata kosmosu
+  col += vec3(0.002, 0.002, 0.004);
+  if (tm > 0.5) col = 1.0 - exp(-col);
+  o = vec4(col, 1.0);
+}
+</script>
+<script id="toneFS" type="x-shader">#version 300 es
+precision highp float;
+uniform sampler2D src; uniform float expo; uniform vec2 scr; out vec4 o;
+void main(){
+  vec3 m = textureLod(src, vec2(0.5), 20.0).rgb;
+  float avg = max(dot(m, vec3(0.3, 0.55, 0.15)), 1e-4);
+  float e = clamp(0.32 / avg, 0.04, 1.2) * expo;
+  vec3 c = texture(src, gl_FragCoord.xy / scr).rgb * e;
+  c = 1.0 - exp(-c); o = vec4(c, 1.0); }
+</script>
+<script id="starVS" type="x-shader">#version 300 es
+precision highp float;
+layout(location=0) in vec4 a;     // xyz, jasność
+layout(location=1) in vec3 col;
+uniform mat4 vp; uniform vec3 cp; uniform float pxs, far;
+out vec3 vc; out float vb;
+void main(){
+  vec3 p = a.xyz;
+  if (far > 0.5) p = cp + a.xyz * 50.0;          // gwiazdy tła: na nieskończoności
+  vec4 q = vp * vec4(p, 1.0);
+  gl_Position = q;
+  float d = max(length(p - cp), 1e-5);
+  float I = far > 0.5 ? a.w : a.w * 2.0e-6 / (d * d);
+  I *= smoothstep(0.0002, 0.0012, d);            // nie oślepiaj, gdy przelatujesz przez gwiazdę
+  float s = clamp(sqrt(I) * 2.2, 0.0, 1.0);
+  gl_PointSize = (1.2 + 3.0 * s) * pxs;
+  vb = min(I, 4.0); vc = col;
+  if (vb < 0.004) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+}
+</script>
+<script id="starFS" type="x-shader">#version 300 es
+precision highp float;
+in vec3 vc; in float vb; out vec4 o;
+void main(){ vec2 d = gl_PointCoord - 0.5; float r2 = dot(d, d) * 4.0;
+  float g = exp(-r2 * 4.0); o = vec4(vc * vb * g, 1.0); }
+</script>
+<script>
+const cv=document.getElementById('c'),msg=document.getElementById('msg');
+function fail(t){msg.textContent=t;msg.style.display='flex';throw new Error(t);}
+const gl=cv.getContext('webgl2',{antialias:false});
+if(!gl)fail('Twoja przeglądarka nie obsługuje WebGL2 (albo jest wyłączony). Spróbuj aktualnego Chrome, Firefoxa, Edge lub Safari (iOS 15+).');
+cv.addEventListener('webglcontextlost',e=>{e.preventDefault();msg.textContent='Karta graficzna zresetowała kontekst WebGL — odśwież stronę.';msg.style.display='flex';});
+const hasFloat=!!gl.getExtension('EXT_color_buffer_float')||!!gl.getExtension('EXT_color_buffer_half_float');
+const VS=`#version 300 es
+in vec2 a;void main(){gl_Position=vec4(a,0,1);}`;
+function sh(t,s){const o=gl.createShader(t);gl.shaderSource(o,s);gl.compileShader(o);if(!gl.getShaderParameter(o,gl.COMPILE_STATUS))fail('Błąd kompilacji shadera: '+gl.getShaderInfoLog(o));return o;}
+function prog(vs,fs){const p=gl.createProgram();gl.attachShader(p,sh(gl.VERTEX_SHADER,vs));gl.attachShader(p,sh(gl.FRAGMENT_SHADER,fs));gl.bindAttribLocation(p,0,'a');gl.linkProgram(p);
+ if(!gl.getProgramParameter(p,gl.LINK_STATUS))fail('Błąd linkowania: '+gl.getProgramInfoLog(p));
+ const u={};const n=gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS);for(let i=0;i<n;i++){const k=gl.getActiveUniform(p,i).name;u[k]=gl.getUniformLocation(p,k);}p.u=u;return p;}
+const $=id=>document.getElementById(id).textContent;
+const pVol=prog(VS,$('volFS')),pTone=prog(VS,$('toneFS')),pStar=prog($('starVS'),$('starFS'));
+// pełnoekranowy trójkąt
+const vaoQ=gl.createVertexArray();gl.bindVertexArray(vaoQ);
+const qb=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,qb);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);
+
+// --- generator liczb losowych z ziarnem
+let seed=12345;const rnd=()=>{seed=(seed*1664525+1013904223)>>>0;return seed/4294967296;};
+const gauss=()=>{let u=rnd()||1e-9,v=rnd();return Math.sqrt(-2*Math.log(u))*Math.cos(6.2831853*v);};
+const hThick=r=>0.0065+0.006*r+0.05*Math.exp(-r*r/(0.08*0.08));
+
+let mapTex=null,vaoS=null,nS=0,vaoB=null,nB=0;
+const img=new Image();
+img.onload=()=>{
+ mapTex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,mapTex);
+ gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,true);
+ gl.texImage2D(gl.TEXTURE_2D,0,gl.RGB8,gl.RGB,gl.UNSIGNED_BYTE,img);
+ gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false);
+ gl.generateMipmap(gl.TEXTURE_2D);
+ gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+ gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+ const ext=gl.getExtension('EXT_texture_filter_anisotropic');if(ext)gl.texParameterf(gl.TEXTURE_2D,ext.TEXTURE_MAX_ANISOTROPY_EXT,8);
+ imgOK=true;ready();
+};
+img.onerror=()=>fail('Nie udało się wczytać tekstury galaktyki. Odśwież stronę.');
+let bTex=null,imgOK=false;
+function ready(){if(!(imgOK&&bTex))return;buildStars();msg.style.display='none';requestAnimationFrame(loop);}
+fetch('map.f32').then(r=>{if(!r.ok)throw new Error(r.status);return r.arrayBuffer();}).then(b=>{
+ bTex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,bTex);gl.pixelStorei(gl.UNPACK_ALIGNMENT,1);
+ gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA32F,576,289,0,gl.RGBA,gl.FLOAT,new Float32Array(b));
+ for(const p of [gl.TEXTURE_MIN_FILTER,gl.TEXTURE_MAG_FILTER])gl.texParameteri(gl.TEXTURE_2D,p,gl.NEAREST);
+ for(const p of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T])gl.texParameteri(gl.TEXTURE_2D,p,gl.CLAMP_TO_EDGE);ready();
+}).catch(e=>fail('Nie udało się wczytać mapy galaktyki ('+e.message+'). Odśwież stronę.'));
+img.src='galaxy.jpg';
+
+function buildStars(){
+ // gwiazdy losowane proporcjonalnie do jasności mapy
+ const M=512,c=document.createElement('canvas');c.width=c.height=M;const x=c.getContext('2d');x.drawImage(img,0,0,M,M);
+ const d=x.getImageData(0,0,M,M).data;const W=new Float32Array(M*M);let s=0;
+ const lin=v=>-Math.log(Math.max(1-Math.min(v/255,0.996),1e-4));
+ for(let i=0;i<M*M;i++){const px=(i%M+0.5)/M*1.2-0.6,pz=(Math.floor(i/M)+0.5)/M*1.2-0.6,r=Math.hypot(px,pz);
+  const L=0.3*lin(d[4*i])+0.55*lin(d[4*i+1])+0.15*lin(d[4*i+2]);s+=r<0.58?Math.max(L-0.02,0):0;W[i]=s;}
+ const N=(navigator.hardwareConcurrency||4)<=4||matchMedia('(pointer:coarse)').matches?160000:320000;
+ const P=new Float32Array(N*4),C=new Float32Array(N*3);
+ for(let k=0;k<N;k++){
+  const t=rnd()*s;let lo=0,hi=M*M-1;while(lo<hi){const m=(lo+hi)>>1;if(W[m]<t)lo=m+1;else hi=m;}
+  const ix=lo%M,iy=Math.floor(lo/M);
+  const X=(ix+rnd())/M*1.2-0.6,Z=(iy+rnd())/M*1.2-0.6,r=Math.hypot(X,Z);
+  const Y=gauss()*hThick(r)*0.75;
+  // jasność: rozkład potęgowy
+  const br=Math.pow(rnd(),6)*8+0.15;
+  P.set([X,Y,Z,br],4*k);
+  const R=d[4*lo]/255,G=d[4*lo+1]/255,B=d[4*lo+2]/255;
+  const tmp=rnd();const sc=tmp<0.15?[0.75,0.85,1.0]:tmp<0.35?[1.0,0.85,0.65]:[1,1,1];
+  const n=Math.max(R,G,B,0.05);C.set([0.5*(R/n)*sc[0]+0.5*sc[0],0.5*(G/n)*sc[1]+0.5*sc[1],0.5*(B/n)*sc[2]+0.5*sc[2]],3*k);
+ }
+ vaoS=mkPts(P,C);nS=N;
+ // tło nieba
+ const NB=6000,PB=new Float32Array(NB*4),CB=new Float32Array(NB*3);
+ for(let k=0;k<NB;k++){let a=gauss(),b=gauss(),c2=gauss();const l=Math.hypot(a,b,c2)||1;PB.set([a/l,b/l,c2/l,Math.pow(rnd(),5)*0.35+0.02],4*k);const w=rnd();CB.set(w<0.3?[0.8,0.88,1]:w<0.6?[1,0.9,0.75]:[1,1,1],3*k);}
+ vaoB=mkPts(PB,CB);nB=NB;
+}
+function mkPts(P,C){const v=gl.createVertexArray();gl.bindVertexArray(v);
+ const b1=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b1);gl.bufferData(gl.ARRAY_BUFFER,P,gl.STATIC_DRAW);gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,4,gl.FLOAT,false,0,0);
+ const b2=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b2);gl.bufferData(gl.ARRAY_BUFFER,C,gl.STATIC_DRAW);gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,3,gl.FLOAT,false,0,0);
+ gl.bindVertexArray(null);return v;}
+
+// --- bufor HDR na wolumen (jeśli się da), inaczej rysujemy od razu z tonemapingiem w JS-ie (expo w shaderze)
+let fbo=null,fTex=null,fW=0,fH=0;
+function ensureFBO(W,H){
+ if(!hasFloat)return false;
+ if(fbo&&fW==W&&fH==H)return true;
+ if(!fTex)fTex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,fTex);
+ gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA16F,W,H,0,gl.RGBA,gl.HALF_FLOAT,null);
+ gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+ if(!fbo)fbo=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,fbo);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,fTex,0);
+ const ok=gl.checkFramebufferStatus(gl.FRAMEBUFFER)===gl.FRAMEBUFFER_COMPLETE;gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+ fW=W;fH=H;return ok;}
+
+// --- kamera: orbita wokół punktu docelowego; przy małym dystansie działa jak lot
+const VIEWS={1:{t:[0,0,0],yaw:0,pitch:0.95,dist:1.35},2:{t:[0.0,0.0,0.27],yaw:0,pitch:0.0,dist:0.0006}};
+const cam={t:[0,0,0],yaw:0,pitch:0.95,dist:1.35};
+const goal={...cam,t:[...cam.t]};let anim=0;
+function setView(v){Object.assign(goal,{t:[...v.t],yaw:v.yaw,pitch:v.pitch,dist:v.dist});anim=1;}
+const kb={};
+addEventListener('keydown',e=>{kb[e.keyCode]=1;if([87,65,83,68,81,69,32].includes(e.keyCode))e.preventDefault();
+ if(e.key==='1')setView(VIEWS[1]);if(e.key==='2')setView(VIEWS[2]);if(e.keyCode===82)setView(VIEWS[1]);});
+addEventListener('keyup',e=>{kb[e.keyCode]=0;});addEventListener('blur',()=>{for(const k in kb)kb[k]=0;});
+const key=k=>kb[k]?1:0;
+function basis(){const cp=Math.cos(cam.pitch),sp=Math.sin(cam.pitch),cy=Math.cos(cam.yaw),sy=Math.sin(cam.yaw);
+ const f=[cp*sy,-sp,-cp*cy],r=[cy,0,sy],u=[r[1]*f[2]-r[2]*f[1],r[2]*f[0]-r[0]*f[2],r[0]*f[1]-r[1]*f[0]];
+ const p=[cam.t[0]-f[0]*cam.dist,cam.t[1]-f[1]*cam.dist,cam.t[2]-f[2]*cam.dist];return {f,r,u,p};}
+function stopAnim(){anim=0;}
+// mysz / dotyk
+const ptrs=new Map();let pinch=null;
+cv.addEventListener('contextmenu',e=>e.preventDefault());
+cv.addEventListener('pointerdown',e=>{cv.focus();stopAnim();ptrs.set(e.pointerId,{x:e.clientX,y:e.clientY,b:e.button,sh:e.shiftKey});cv.setPointerCapture(e.pointerId);cv.style.cursor='grabbing';
+ if(ptrs.size===2){const [a,b]=[...ptrs.values()];pinch={d:Math.hypot(a.x-b.x,a.y-b.y),x:(a.x+b.x)/2,y:(a.y+b.y)/2};}});
+cv.addEventListener('pointermove',e=>{const q=ptrs.get(e.pointerId);if(!q)return;const dx=e.clientX-q.x,dy=e.clientY-q.y;q.x=e.clientX;q.y=e.clientY;
+ if(ptrs.size>=2&&pinch){const [a,b]=[...ptrs.values()];const d=Math.hypot(a.x-b.x,a.y-b.y),mx=(a.x+b.x)/2,my=(a.y+b.y)/2;
+  cam.dist=Math.min(4,Math.max(0.0002,cam.dist*pinch.d/Math.max(d,1)));pan(mx-pinch.x,my-pinch.y);pinch={d,x:mx,y:my};return;}
+ if(q.b===2||q.b===1||q.sh)pan(dx,dy);
+ else{cam.yaw+=dx*0.005;cam.pitch=Math.max(-1.55,Math.min(1.55,cam.pitch+dy*0.005));}});
+function pan(dx,dy){const {r,u}=basis();const s=Math.max(cam.dist,0.002)*2*Math.tan(0.5)/cv.clientHeight*1.0;
+ for(let i=0;i<3;i++)cam.t[i]+=(-dx*r[i]+dy*u[i])*s;}
+for(const ev of ['pointerup','pointercancel','lostpointercapture'])cv.addEventListener(ev,e=>{if(ptrs.delete(e.pointerId)){pinch=null;if(!ptrs.size)cv.style.cursor='grab';}});
+cv.addEventListener('wheel',e=>{e.preventDefault();stopAnim();const d=e.deltaY*(e.deltaMode===1?33:e.deltaMode===2?cv.clientHeight:1);
+ cam.dist=Math.min(4,Math.max(0.0002,cam.dist*Math.exp(d*0.0015)));},{passive:false});
+for(const b of document.querySelectorAll('#pad button')){const k=+b.dataset.k;
+ b.addEventListener('pointerdown',e=>{e.preventDefault();kb[k]=1;b.setPointerCapture(e.pointerId);});
+ for(const ev of ['pointerup','pointercancel','lostpointercapture'])b.addEventListener(ev,()=>{kb[k]=0;});}
+
+function persp(fy,asp,n,f){return [1/(fy*asp),0,0,0, 0,1/fy,0,0, 0,0,(f+n)/(n-f),-1, 0,0,2*f*n/(n-f),0];}
+function mul(a,b){const o=new Array(16).fill(0);for(let i=0;i<4;i++)for(let j=0;j<4;j++)for(let k=0;k<4;k++)o[j*4+i]+=a[k*4+i]*b[j*4+k];return o;}
+
+const DPR=Math.min(devicePixelRatio||1,1.25);
+let t0=performance.now(),last=t0,expo=1,scale=1,fpsAcc=0,fpsN=0;
+function loop(now){
+ if(gl.isContextLost())return;
+ const dt=Math.min(Math.max((now-last)/1000,0),0.1);last=now;
+ // adaptacja rozdzielczości do wydajności
+ fpsAcc+=dt;fpsN++;if(fpsN>=30){const fps=fpsN/fpsAcc;if(fps<40&&scale>0.5)scale-=0.1;else if(fps>57&&scale<1)scale+=0.1;fpsAcc=0;fpsN=0;}
+ const W=Math.max(1,cv.clientWidth*DPR|0),H=Math.max(1,cv.clientHeight*DPR|0);if(cv.width!=W||cv.height!=H){cv.width=W;cv.height=H;}
+ const rw=Math.max(1,W*scale|0),rh=Math.max(1,H*scale|0);
+ // ruch klawiszami
+ const boost=1+3*key(16);const sp=Math.max(cam.dist,0.003)*0.8*boost*dt;
+ let mv=[key(68)-key(65),key(69)+key(32)-key(81),key(87)-key(83)];
+ if(mv[0]||mv[1]||mv[2]){stopAnim();const {f,r}=basis();for(let i=0;i<3;i++)cam.t[i]+=(r[i]*mv[0]+f[i]*mv[2])*sp+(i==1?mv[1]*sp:0);}
+ if(anim){const k=1-Math.exp(-dt*2.5);for(const n of ['yaw','pitch'])cam[n]+=(goal[n]-cam[n])*k;
+  cam.dist=Math.exp(Math.log(cam.dist)+(Math.log(goal.dist)-Math.log(cam.dist))*k);for(let i=0;i<3;i++)cam.t[i]+=(goal.t[i]-cam.t[i])*k;
+  if(Math.abs(Math.log(goal.dist/cam.dist))<0.01&&Math.abs(goal.yaw-cam.yaw)<0.002)anim=0;}
+ const B=basis(),fy=Math.tan(0.5);
+ // wolumen
+ const useF=ensureFBO(rw,rh);
+ gl.bindFramebuffer(gl.FRAMEBUFFER,useF?fbo:null);gl.viewport(0,0,useF?rw:W,useF?rh:H);gl.disable(gl.BLEND);
+ gl.useProgram(pVol);gl.bindVertexArray(vaoQ);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,mapTex);
+ gl.uniform1i(pVol.u.map,0);gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,bTex);gl.uniform1i(pVol.u.bmap,1);gl.activeTexture(gl.TEXTURE0);gl.uniform2f(pVol.u.res,useF?rw:W,useF?rh:H);gl.uniform3fv(pVol.u.cp,B.p);gl.uniform3fv(pVol.u.cf,B.f);gl.uniform3fv(pVol.u.cr,B.r);gl.uniform3fv(pVol.u.cu,B.u);
+ gl.uniform1f(pVol.u.fy,fy);gl.uniform1f(pVol.u.time,(now-t0)/1000);gl.uniform1f(pVol.u.tm,useF?0:1);
+ gl.drawArrays(gl.TRIANGLES,0,3);
+ // gwiazdy
+ const view=[B.r[0],B.u[0],-B.f[0],0, B.r[1],B.u[1],-B.f[1],0, B.r[2],B.u[2],-B.f[2],0,
+  -(B.r[0]*B.p[0]+B.r[1]*B.p[1]+B.r[2]*B.p[2]),-(B.u[0]*B.p[0]+B.u[1]*B.p[1]+B.u[2]*B.p[2]),(B.f[0]*B.p[0]+B.f[1]*B.p[1]+B.f[2]*B.p[2]),1];
+ const vp=mul(persp(fy,W/H,Math.max(cam.dist*0.01,1e-5),100),view);
+ window._dbg={W,H,rw,rh,scale,useF};
+ drawFinal(useF,W,H,rw,rh,vp,B);
+ requestAnimationFrame(loop);}
+function drawFinal(useF,W,H,rw,rh,vp,B){
+ if(useF){ // tonemapping z HDR (z przeskalowaniem do pełnej rozdzielczości)
+  gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.viewport(0,0,W,H);gl.useProgram(pTone);gl.bindVertexArray(vaoQ);
+  gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,fTex);gl.generateMipmap(gl.TEXTURE_2D);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_NEAREST);
+  gl.uniform1i(pTone.u.src,0);gl.uniform1f(pTone.u.expo,expo);gl.uniform2f(pTone.u.scr,W,H);
+  gl.drawArrays(gl.TRIANGLES,0,3);}
+ gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE);gl.useProgram(pStar);
+ gl.uniformMatrix4fv(pStar.u.vp,false,vp);gl.uniform3fv(pStar.u.cp,B.p);gl.uniform1f(pStar.u.pxs,DPR);
+ gl.uniform1f(pStar.u.far,1);gl.bindVertexArray(vaoB);gl.drawArrays(gl.POINTS,0,nB);
+ gl.uniform1f(pStar.u.far,0);gl.bindVertexArray(vaoS);gl.drawArrays(gl.POINTS,0,nS);
+ gl.disable(gl.BLEND);}
+cv.focus();
+</script></body></html>

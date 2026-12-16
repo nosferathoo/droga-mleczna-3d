@@ -21,6 +21,8 @@ uniform sampler3D nz;
 uniform vec2 res;
 uniform vec3 cp, cf, cr, cu;
 uniform float fy, time, tm, BULGE_GAIN;
+uniform int NS;    // liczba kroków marszu (mniej w ruchu)
+uniform ivec2 il;  // przeplot: (n, faza) — w tym przebiegu liczona tylko co n-ta komórka siatki 16x16
 uniform vec2 pj;   // przesunięcie podpikselowe (antyaliasing przy uśrednianiu klatek)
 out vec4 o;
 const float HALF = 0.6;     // pole ramion obejmuje [-0.6,0.6]^2
@@ -140,6 +142,7 @@ float bulgeD(vec3 p){
 }
 
 void main(){
+  if (il.x > 1) { ivec2 q = ivec2(gl_FragCoord.xy) & 15; if ((((q.x + q.y * 16) * 157) & (il.x - 1)) != il.y) discard; }
   vec2 uv = (2.0 * (gl_FragCoord.xy + pj) - res) / res.y;
   vec3 rd = normalize(cf + (uv.x * fy) * cr + (uv.y * fy) * cu);
   vec3 ro = cp;
@@ -157,13 +160,14 @@ void main(){
   else { float s = sqrt(D); t0 = max(t0, (-B - s) / A); t1 = min(t1, (-B + s) / A); }
   vec3 col = vec3(0.0);
   if (t1 > t0) {
-    const int N = 140;
+    int N = NS;
     float a = max(t0, 0.0004), b = max(t1, a * 1.001);
     float la = log(a), lb = log(b);
     float jit = hash(gl_FragCoord.xy + fract(time) * 17.0);
     vec3 T = vec3(1.0);
     float tp = a;
-    for (int i = 1; i <= N; i++) {
+    for (int i = 1; i <= 160; i++) {
+      if (i > N) break;
       float tn = exp(mix(la, lb, (float(i) - 1.0 + jit) / float(N)));
       if (i == N) tn = b;
       float dt = tn - tp;
@@ -628,6 +632,11 @@ function mkHDR(t,W,H){gl.bindTexture(gl.TEXTURE_2D,t);gl.texImage2D(gl.TEXTURE_2
 function ensureAcc(W,H){for(let i=0;i<2;i++){if(!acT[i]){acT[i]=gl.createTexture();acF[i]=gl.createFramebuffer();}
  mkHDR(acT[i],W,H);gl.bindFramebuffer(gl.FRAMEBUFFER,acF[i]);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,acT[i],0);}
  gl.bindFramebuffer(gl.FRAMEBUFFER,null);acN=0;}
+// dwa komplety buforów: do ruchu (niska rozdzielczość) i do spoczynku (pełna) — przełączanie bez realokacji
+const SL={m:null,s:null};let curSl='m';
+function useSlot(k){if(k===curSl)return;SL[curSl]={fbo,fTex,fW,fH,a0:acT[0],a1:acT[1],f0:acF[0],f1:acF[1],acI,acN,acKey};
+ const o=SL[k];if(o){({fbo,fTex,fW,fH,acI,acN,acKey}=o);acT[0]=o.a0;acT[1]=o.a1;acF[0]=o.f0;acF[1]=o.f1;}
+ else{fbo=null;fTex=null;fW=fH=0;acT[0]=acT[1]=acF[0]=acF[1]=null;acI=0;acN=0;acKey='';}curSl=k;}
 function ensureFBO(W,H){
  if(!hasFloat)return false;
  if(fbo&&fW==W&&fH==H)return true;
@@ -675,20 +684,20 @@ function persp(fy,asp,n,f){return [1/(fy*asp),0,0,0, 0,1/fy,0,0, 0,0,(f+n)/(n-f)
 function mul(a,b){const o=new Array(16).fill(0);for(let i=0;i<4;i++)for(let j=0;j<4;j++)for(let k=0;k<4;k++)o[j*4+i]+=a[k*4+i]*b[j*4+k];return o;}
 
 const DPR=Math.min(devicePixelRatio||1,1.5);
-let stillN=0,prevMoving=true,msMove=30,upOK=0,lastDt=0.016,t0=performance.now(),last=t0,expo=1,scale=1,fpsAcc=0,fpsN=0;
+// renderowanie progresywne (cel: 60 kl./s):
+//  - w ruchu: mniej kroków marszu i obniżona rozdzielczość, dobierana co kilka klatek do ~16 ms,
+//  - w spoczynku: pełna rozdzielczość i jakość, ale klatka liczona w n przebiegach z przeplotem (każdy liczy równomiernie
+//    rozrzuconą 1/n pikseli, więc kosztuje tyle samo, ~10 ms); gotowe klatki są uśredniane, po 64 obraz jest czysty i GPU odpoczywa.
+const NS_MOVE=64,NS_STILL=140,TGT=16.7,BUD=10;
+// skala w ruchu: stałe poziomy (zmiana rozdzielczości = nowe bufory, więc zmieniamy ją rzadko)
+const LV=[];for(let k=0;k<=16;k++)LV.push(Math.min(1,0.12*Math.pow(1.152,k)));
+let stillN=0,prevMoving=true,msMove=TGT,lastDt=0.016,t0=performance.now(),last=t0,lastFin=t0,lvl=8,lvlCeil=16,ceilT=0,good=0,fpsAcc=0,scale=LV[8];
+// przebiegi w spoczynku; znacznik (fence) pilnuje, by GPU nie dostało nowej pracy, zanim skończy poprzednią
+let fences=[],pass=-1,nI=16,miss=0,passN=0,cleanF=0,fTime=0,fPJ=[0,0],costKey='';
 function loop(now){
  if(gl.isContextLost())return;
- const raw=Math.max(now-last,0);const dt=Math.min(raw/1000,0.1);last=now;lastDt=dt;
- // renderowanie progresywne: w ruchu niższa rozdzielczość (dobierana do ~20 kl./s),
- // po zatrzymaniu kamery pełna rozdzielczość, doczyszczana uśrednianiem klatek
- const moving=stillN<3;
- if(moving&&prevMoving&&raw>0&&raw<2000){msMove=msMove*0.9+raw*0.1;
-  fpsAcc++;if(fpsAcc>=4){fpsAcc=0;scale=Math.min(1,Math.max(0.3,scale*Math.min(1.15,Math.max(0.6,Math.sqrt(45/msMove)))));msMove=45;}}
- prevMoving=moving;
- // w spoczynku: pełna rozdzielczość, ale klatka nie dłuższa niż ~0,4 s (bezpiecznie dla sterowników)
- const sc=moving?scale:Math.min(1,scale*Math.sqrt(400/Math.max(msMove,1)));
+ const raw=Math.max(now-last,0);const dt=Math.min(raw/1000,0.1);last=now;
  const W=Math.max(1,cv.clientWidth*DPR|0),H=Math.max(1,cv.clientHeight*DPR|0);if(cv.width!=W||cv.height!=H){cv.width=W;cv.height=H;}
- const rw=Math.max(1,W*sc|0),rh=Math.max(1,H*sc|0);
  // ruch klawiszami
  const boost=1+3*key(16);const sp=Math.max(cam.dist,0.003)*0.8*boost*dt;
  let mv=[key(68)-key(65),key(69)+key(32)-key(81),key(87)-key(83)];
@@ -697,22 +706,53 @@ function loop(now){
   cam.dist=Math.exp(Math.log(cam.dist)+(Math.log(goal.dist)-Math.log(cam.dist))*k);for(let i=0;i<3;i++)cam.t[i]+=(goal.t[i]-cam.t[i])*k;
   if(Math.abs(Math.log(goal.dist/cam.dist))<0.01&&Math.abs(goal.yaw-cam.yaw)<0.002)anim=0;}
  const B=basis(),fy=Math.tan(0.5);
- // wolumen
- const useF=ensureFBO(rw,rh);
- gl.bindFramebuffer(gl.FRAMEBUFFER,useF?fbo:null);gl.viewport(0,0,useF?rw:W,useF?rh:H);gl.disable(gl.BLEND);
- gl.useProgram(pVol);gl.bindVertexArray(vaoQ);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,fldTex);
- gl.uniform1i(pVol.u.fld,0);gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_3D,nzTex);gl.uniform1i(pVol.u.nz,1);gl.activeTexture(gl.TEXTURE0);gl.uniform2f(pVol.u.res,useF?rw:W,useF?rh:H);gl.uniform3fv(pVol.u.cp,B.p);gl.uniform3fv(pVol.u.cf,B.f);gl.uniform3fv(pVol.u.cr,B.r);gl.uniform3fv(pVol.u.cu,B.u);
- gl.uniform1f(pVol.u.fy,fy);gl.uniform1f(pVol.u.time,(now-t0)/1000);gl.uniform1f(pVol.u.tm,useF?0:1);gl.uniform1f(pVol.u.BULGE_GAIN,window.BG||1.0);
- const ck0=[...B.p,...B.f].map(v=>v.toFixed(6)).join(),ck=ck0+rw+'x'+rh;if(ck0!==camKey0){camKey0=ck0;stillN=0;}else stillN++;if(ck!==acKey){acKey=ck;acN=0;}
- frameNo++;const hal=(i,b)=>{let f=1,r=0;while(i>0){f/=b;r+=f*(i%b);i=Math.floor(i/b);}return r;};
- gl.uniform2f(pVol.u.pj,acN?hal(frameNo,2)-0.5:0,acN?hal(frameNo,3)-0.5:0);
- gl.drawArrays(gl.TRIANGLES,0,3);
- // gwiazdy
+ const ck0=[...B.p,...B.f].map(v=>v.toFixed(6)).join();if(ck0!==camKey0){camKey0=ck0;stillN=0;}else stillN++;
+ const moving=stillN<2||!hasFloat;
+ if(moving){
+  // dobór rozdzielczości do ~60 kl./s; „sufit” pamięta poziom, na którym było za wolno (bez ciągłego piłowania)
+  if(prevMoving&&raw>0&&raw<500){msMove=msMove*0.7+raw*0.3;fpsAcc++;
+   if(msMove>TGT*1.3&&fpsAcc>=4){const d=Math.max(1,Math.ceil(Math.log(Math.sqrt(msMove/TGT))/Math.log(1.152)));
+    lvlCeil=lvl-1;ceilT=now;lvl=Math.max(0,lvl-d);fpsAcc=0;good=0;msMove=TGT;}
+   else if(raw<TGT*1.15){if(++good>=12&&lvl<lvlCeil){lvl++;good=0;fpsAcc=0;}}
+   else good=0;}
+  if(now-ceilT>2500)lvlCeil=LV.length-1;
+  scale=LV[lvl];pass=-1;
+ }
+ prevMoving=moving;
+ const sc=moving?scale:1;
+ const rw=Math.max(1,W*sc|0),rh=Math.max(1,H*sc|0);
+ useSlot(moving?'m':'s');const useF=ensureFBO(rw,rh);
+ const ck=ck0+rw+'x'+rh;if(ck!==acKey){acKey=ck;acN=0;}
+ let il=[1,0],finish=true;
+ if(!moving&&useF){
+  if(acN>=64&&pass<0){requestAnimationFrame(loop);return;}   // obraz czysty: nic nie liczymy
+  // najwyżej 2 przebiegi w kolejce GPU (jeden liczony, jeden czeka) — kolejka nie puchnie, a GPU nie stoi bezczynnie
+  while(fences.length&&gl.getSyncParameter(fences[0],gl.SYNC_STATUS)===gl.SIGNALED)gl.deleteSync(fences.shift());
+  if(fences.length>=2){miss++;requestAnimationFrame(loop);return;}
+  const hal=(i,b)=>{let f=1,r=0;while(i>0){f/=b;r+=f*(i%b);i=Math.floor(i/b);}return r;};
+  if(pass<0){
+   if(costKey!==ck){costKey=ck; // nowy kadr: liczba przebiegów z kosztu klatki ruchu (przeliczonego na pełną rozdzielczość i jakość)
+    const F=TGT*0.4/(scale*scale)*NS_STILL/NS_MOVE;nI=1;while(nI<256&&F/nI>BUD)nI*=2;cleanF=0;}
+   else if(passN>0){ // korekta po poprzedniej klatce: GPU nie nadążało -> więcej przebiegów; luz -> mniej
+    if(miss>passN*0.5&&nI<256){nI*=2;cleanF=0;}
+    else if(miss===0&&nI>1){if(++cleanF>=2){nI/=2;cleanF=0;}}
+    else cleanF=0;}
+   pass=0;miss=0;passN=0;frameNo++;fTime=(now-t0)/1000;fPJ=acN?[hal(frameNo,2)-0.5,hal(frameNo,3)-0.5]:[0,0];}
+  il=[nI,pass];pass++;passN++;finish=pass>=nI;if(finish)pass=-1;
+ }else{frameNo++;fTime=(now-t0)/1000;fPJ=[0,0];}
  const view=[B.r[0],B.u[0],-B.f[0],0, B.r[1],B.u[1],-B.f[1],0, B.r[2],B.u[2],-B.f[2],0,
   -(B.r[0]*B.p[0]+B.r[1]*B.p[1]+B.r[2]*B.p[2]),-(B.u[0]*B.p[0]+B.u[1]*B.p[1]+B.u[2]*B.p[2]),(B.f[0]*B.p[0]+B.f[1]*B.p[1]+B.f[2]*B.p[2]),1];
  const vp=mul(persp(fy,W/H,Math.max(cam.dist*0.01,1e-5),100),view);
- window._dbg={W,H,rw,rh,scale,sc,msMove,useF};
- drawFinal(useF,W,H,rw,rh,vp,B);
+ // wolumen
+ gl.bindFramebuffer(gl.FRAMEBUFFER,useF?fbo:null);gl.viewport(0,0,useF?rw:W,useF?rh:H);gl.disable(gl.BLEND);
+ gl.useProgram(pVol);gl.bindVertexArray(vaoQ);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,fldTex);
+ gl.uniform1i(pVol.u.fld,0);gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_3D,nzTex);gl.uniform1i(pVol.u.nz,1);gl.activeTexture(gl.TEXTURE0);gl.uniform2f(pVol.u.res,useF?rw:W,useF?rh:H);gl.uniform3fv(pVol.u.cp,B.p);gl.uniform3fv(pVol.u.cf,B.f);gl.uniform3fv(pVol.u.cr,B.r);gl.uniform3fv(pVol.u.cu,B.u);
+ gl.uniform1f(pVol.u.fy,fy);gl.uniform1f(pVol.u.time,fTime);gl.uniform1f(pVol.u.tm,useF?0:1);gl.uniform1f(pVol.u.BULGE_GAIN,window.BG||1.0);
+ gl.uniform1i(pVol.u.NS,moving?NS_MOVE:NS_STILL);gl.uniform2f(pVol.u.pj,fPJ[0],fPJ[1]);gl.uniform2i(pVol.u.il,il[0],il[1]);
+ gl.drawArrays(gl.TRIANGLES,0,3);
+ window._dbg={W,H,rw,rh,scale,sc,msMove,useF,nI,pass,acN,moving};
+ if(finish){lastDt=Math.min((now-lastFin)/1000,0.25);lastFin=now;drawFinal(useF,W,H,rw,rh,vp,B);}
+ if(!moving&&useF){fences.push(gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE,0));gl.flush();}
  requestAnimationFrame(loop);}
 function drawFinal(useF,W,H,rw,rh,vp,B){
  if(useF){ // tonemapping z HDR (z przeskalowaniem do pełnej rozdzielczości)

@@ -100,7 +100,15 @@ vec2  h22(vec2 p){ vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973)); 
 // zwarte obiekty w 3D (mgławice HII, gromady): w komórkach siatki losowy punkt na losowej wysokości.
 // Jasność z dokładnej odległości promienia od punktu (rzut kuli gaussowskiej); każdy obiekt liczony tylko w tym odcinku,
 // w którym leży. Gdy komórki są mniejsze niż kilka pikseli, płynnie zastępuje je średnia jasność warstwy.
-vec3 RO, RD;
+vec3 RO, RD; float OUTV;
+#define IAF 1.5
+#define GRF 0.2
+#define GRA 0.30
+#define HIIP 2.5
+#define HIIS 0.0034
+#define HIIG 0.55
+#define LANEK 1.25
+#define BLK 0.6
 float dots3(vec2 pxz, float sc, float prob, float szW, float szPx, float yc0, float yh, float seed,
             float tp, float tn, float fpe, float wv, out float best){
   best = 0.0;
@@ -148,6 +156,7 @@ void main(){
   vec3 ro = cp;
   RO = ro; RD = rd;
   pxa = 2.0 * fy / res.y;
+  OUTV = smoothstep(0.03, 0.15, abs(ro.y));
   float t0 = 0.0, t1 = 1e9;
   if (abs(rd.y) > 1e-6) {
     float a = (-YB - ro.y) / rd.y, b = (YB - ro.y) / rd.y;
@@ -188,8 +197,8 @@ void main(){
         float grain = (0.75 + 0.5 * nb) * cascadeL(pm, fpb, 300.0, 0.14, 2.0, 0.0);   // ziarnistość gęstego pola gwiazd
         // kolor: białożółte jądro, pomarańczowe obrzeża (stare, bogate w metale gwiazdy)
         float rr = length(pm / vec3(1.0, 0.8, 1.0));
-        vec3 cB = mix(vec3(1.00, 0.90, 0.74), vec3(1.00, 0.66, 0.38), smoothstep(0.01, 0.09, rr));
-        em += cB * 260.0 * BULGE_GAIN * bd * grain * dt;
+        vec3 cB = mix(vec3(1.00, 0.90, 0.74), vec3(1.00, 0.80, 0.58), smoothstep(0.01, 0.09, rr));
+        em += cB * mix(230.0, 150.0, OUTV) * BULGE_GAIN * bd * grain * dt;
       }
 
       // ---- dysk
@@ -214,12 +223,19 @@ void main(){
         vec3 Q = vec3(sxz.x, ps.y * 1.15, sxz.y);
         float mott = fbmL(Q + 1.3, 42.0, fpe, 6);                 // miękkie kłęby
         float fine = fbmL(Q + 4.1, 190.0, fpe, 6);                // ziarnista faktura
-        float cL = cascadeL(Q, fpe, 300.0, 0.16, 5.0, 0.0);
+        float cL = cascadeL(Q, fpe * mix(1.0, GRF, OUTV), 300.0, mix(0.16, GRA, OUTV), 5.0, 0.0);
         // stary dysk: ciepły w środku, coraz bardziej neutralny na zewnątrz
+        // widok z zewnątrz (nad dyskiem): kolory jak na mapie referencyjnej (lawendowy dysk, gładkie światło między ramionami);
+        // z wnętrza dysku i z boku: cieplejsza, „fotograficzna” Droga Mleczna i bez dodatkowej mgiełki
         vec3 cDisk = mix(vec3(1.00, 0.82, 0.62), vec3(1.00, 0.93, 0.84), smoothstep(0.08, 0.20, r));
         cDisk = mix(cDisk, vec3(0.92, 0.93, 1.00), smoothstep(0.24, 0.44, r));
+        vec3 cMap = mix(vec3(1.00, 0.84, 0.68), vec3(0.84, 0.84, 1.04), smoothstep(0.07, 0.17, r));
+        cMap = mix(cMap, vec3(0.74, 0.80, 1.12), smoothstep(0.22, 0.42, r));
+        cDisk = mix(cDisk, cMap, OUTV);
         float ft = fThick(r);
-        em += cDisk * glow * (0.30 + 0.60 * mott + 0.22 * fine) * cL * ((1.0 - ft) * wOld + ft * wTk);
+        // gładki dysk wykładniczy (światło między ramionami) + poświata ramion
+        float sm = IAF * OUTV * (0.72 * exp(-r / 0.17) * smoothstep(0.56, 0.30, r) + 0.45 * exp(-r / 0.25) * smoothstep(0.62, 0.40, r)) * (0.35 + 0.65 * smoothstep(0.06, 0.15, r));
+        em += cDisk * (glow * (0.30 + 0.60 * mott + 0.22 * fine) * ((1.0 - ft) * wOld + ft * wTk) + sm * (0.6 + 0.5 * mott) * wOld) * cL;
         // młode gwiazdy: kłęby gromad w pasmach (dwie skale, jak w wersji 2D)
         float c1 = 0.5, c2 = 0.5;
         bool young = band > 0.004 && wYg > 1e-5;
@@ -228,15 +244,18 @@ void main(){
         vec3 cY = mix(vec3(0.85, 0.88, 1.08), vec3(0.52, 0.72, 1.32), smoothstep(0.40, 0.62, fbmL(Q + 40.0, 34.0, fpe, 4)));
         cY = mix(cY, vec3(0.95, 0.82, 0.80), smoothstep(0.085, 0.065, r));
         if (young) {
-        em += cY * band * (0.45 + 2.2 * clump) * cL * wYg;
+        em += cY * band * (0.45 + 2.2 * clump) * (0.75 + 0.5 * fine * fine * 2.0) * cL * wYg;
         // zwarte obiekty: mgławice HII, czerwone węzły Hα, niebieskie gromady otwarte (prawdziwe punkty w 3D)
         vec3 pc = abs(rd.y) > 0.03 ? ro + rd * clamp((ywg - ro.y) / rd.y, tp, tn) : ps;
         vec2 ph = pc.xz + (vec2(c1, c2) - 0.5) * 0.012;
         float hb, kb, gb;
         float wvH = wG(y0, y1, ywg, hy * 0.6, dt);
-        float hd1 = dots3(ph, 50.0, 0.12 + 0.45 * min(pk, 1.5), 0.0050, 1.5, ywg, hy * 0.5, 41.0, tp, tn, fpe, wvH, hb);
+        float hd1 = dots3(ph, 50.0, 0.12 + 0.45 * min(pk, 1.5), HIIS, 1.5, ywg, hy * 0.5, 41.0, tp, tn, fpe, wvH, hb);
         float hsel = smoothstep(0.30, 0.56, c2 * 0.6 + c1 * 0.4) * smoothstep(0.05, 0.40, band) * smoothstep(0.05, 0.10, r);
-        em += (vec3(1.25, 0.40, 0.66) * 2.6 * hd1 + vec3(1.6, 1.0, 1.25) * 3.0 * hd1 * hb * c2) * hsel;
+        em += (vec3(1.25, 0.40, 0.66) * 2.6 * hd1 + vec3(1.6, 1.0, 1.25) * 3.0 * hd1 * hb * c2) * hsel * HIIG;
+        float pkn = OUTV > 0.0 ? fbmL(Q + 23.0, 140.0, fpe, 5) : 0.0;
+        float pz = smoothstep(0.53, 0.68, pkn * 0.7 + c2 * 0.3) * smoothstep(0.08, 0.45, band) * min(pk, 1.5) * smoothstep(0.06, 0.10, r);
+        em += vec3(1.30, 0.42, 0.62) * HIIP * OUTV * pz * (0.6 + 0.8 * fine) * cL * wYg;
         float kd = dots3(ph, 120.0, 0.24, 0.0011, 1.2, ywg, hy * 0.5, 3.0, tp, tn, fpe, wvH, kb);
         em += vec3(1.0, 0.14, 0.32) * 2.2 * kd * band * (0.5 + min(pk, 1.0));
         float gd = dots3(pc.xz, 170.0, 0.10 + 0.5 * clump, 0.00030, 1.0, ywg, hy * 0.6, 17.0, tp, tn, fpe, wvH, gb);
@@ -253,7 +272,7 @@ void main(){
         vec2 bb = barXY(ps.xz);
         float off = sign(bb.x) * (0.014 + 0.9 * bb.x * bb.x);
         float bl = exp(-pow((bb.y - off) / 0.0055, 2.0)) * smoothstep(0.015, 0.035, abs(bb.x)) * smoothstep(0.16, 0.10, abs(bb.x));
-        tau = (lane * 2.4 * (0.45 + smoothstep(0.34, 0.64, c2)) + band * 0.9 * fil + glow * 0.04 + 0.10 * smoothstep(0.50, 0.15, r) + bl * 3.0 * (0.4 + fine)) * dc * wD;
+        tau = (lane * LANEK * (0.45 + smoothstep(0.34, 0.64, c2)) + band * 0.9 * fil + glow * 0.04 + 0.04 * smoothstep(0.50, 0.15, r) + bl * BLK * (0.4 + fine)) * dc * wD;
       }
       vec3 tr = exp(-tau * vec3(1.0, 1.22, 1.5));
       em *= smoothstep(0.004, 0.05, 0.5 * (tp + tn));   // bliskie gwiazdy widać jako punkty, nie jako mgłę
@@ -457,7 +476,7 @@ void main(){
     s1 += l; s2 += l * l; }
   // średnia z tej samej siatki (najwyższy poziom mipmapy tekstury o dowolnym rozmiarze nie jest dokładną średnią)
   float avg = max(s1 / 4096.0, 1e-4);
-  float ea = clamp(0.32 / avg, 0.04, 0.9), em = 0.9 / max(s2 / max(s1, 1e-6), 1e-4);
+  float ea = clamp(0.32 / avg, 0.04, 0.9), em = 0.76 / max(s2 / max(s1, 1e-6), 1e-4);
   float e = ea * min(1.0, pow(em / ea, 0.9));
   float p = texelFetch(prev, ivec2(0), 0).r;
   o = vec4(k >= 1.0 || p <= 0.0 ? e : exp(mix(log(p), log(e), k)), 0, 0, 1);
@@ -648,8 +667,8 @@ function ensureFBO(W,H){
  fW=W;fH=H;return ok;}
 
 // --- kamera: orbita wokół punktu docelowego; przy małym dystansie działa jak lot
-const VIEWS={1:{t:[0,0,0],yaw:0,pitch:0.95,dist:1.35},2:{t:[0.0,0.0,0.27],yaw:0,pitch:0.0,dist:0.0006}};
-const cam={t:[0,0,0],yaw:0,pitch:0.95,dist:1.35};
+const VIEWS={1:{t:[0,0,0],yaw:0.1,pitch:1.55,dist:1.08},2:{t:[0.0,0.0,0.27],yaw:0,pitch:0.0,dist:0.0006}};
+const cam={t:[0,0,0],yaw:0.1,pitch:1.55,dist:1.08};   // widok ogólny: z góry, kadr jak na mapie referencyjnej
 const goal={...cam,t:[...cam.t]};let anim=0;
 function setView(v){Object.assign(goal,{t:[...v.t],yaw:v.yaw,pitch:v.pitch,dist:v.dist});anim=1;}
 const kb={};

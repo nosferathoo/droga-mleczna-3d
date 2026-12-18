@@ -104,9 +104,9 @@ vec3 RO, RD; float OUTV;
 #define IAF 1.5
 #define GRF 0.2
 #define GRA 0.30
-#define HIIP 3.2
+#define HIIP 2.2
 #define HIIS 0.0034
-#define HIIG 0.8
+#define HIIG 0.55
 #define LANEK 1.25
 #define BLK 0.6
 #define INF 0.0
@@ -290,53 +290,72 @@ void main(){
   o = vec4(col, 1.0);
 }
 </script>
+<script id="strVS" type="x-shader">#version 300 es
+// odcinki pasm i odgałęzień z mapy: prostokąt wokół odcinka w układzie pola ramion
+layout(location=0) in vec4 a; layout(location=1) in vec4 sg; layout(location=2) in vec2 st;
+out vec2 vp; flat out vec4 vs; flat out vec2 vt;
+void main(){ vp = a.xy; vs = sg; vt = st; gl_Position = vec4(a.xy / 0.6, 0.0, 1.0); }
+</script>
+<script id="strFS" type="x-shader">#version 300 es
+precision highp float;
+in vec2 vp; flat in vec4 vs; flat in vec2 vt; out vec4 o;
+void main(){
+  vec2 pa = vp - vs.xy, ba = vs.zw - vs.xy;
+  float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-12), 0.0, 1.0);
+  float d = length(pa - ba * h);
+  float w = vt.y > 1.5 ? 0.0040 : (vt.y > 0.5 ? 0.0042 : 0.0055);
+  float v = vt.x * exp(-d * d / (w * w));
+  o = vec4(vt.y < 0.5 ? v : 0.0, vt.y > 0.5 && vt.y < 1.5 ? v : 0.0, vt.y > 1.5 ? v : 0.0, 0.0);
+}
+</script>
 <script id="bakeFS" type="x-shader">#version 300 es
 precision highp float;
 // Pole ramion spiralnych liczone raz przy starcie z parametrycznego opisu ramion (wersja proceduralna 2D).
 // R: poświata dysku i ramion /4, G: pasma młodych gwiazd, B: pył w ramionach /2, A: skłonność do obszarów HII /2
 out vec4 o;
+uniform sampler2D strT;   // pasma (R), odgałęzienia (G) i ciemne pasma pyłu (B) odczytane z mapy
 #define TAU 6.28318531
 const vec4 ARM[91] = vec4[91](
-    vec4(0.0910, 0.107, 0.12, 0.53), vec4(0.0972, 0.414, 0.46, 0.66),
-    vec4(0.1143, 0.794, 0.88, 0.73), vec4(0.1272, 0.927, 1.03, 0.64),
-    vec4(0.1331, 0.719, 0.80, 0.53), vec4(0.1400, 0.463, 0.51, 0.56),
-    vec4(0.1469, 0.555, 0.62, 0.69), vec4(0.1547, 0.786, 0.87, 0.86),
-    vec4(0.1647, 0.875, 0.97, 0.85), vec4(0.1788, 0.917, 1.02, 0.84),
-    vec4(0.1902, 0.923, 1.03, 0.87), vec4(0.2018, 0.949, 1.05, 0.74),
-    vec4(0.2149, 0.932, 1.04, 0.60), vec4(0.2307, 0.823, 0.91, 0.64),
-    vec4(0.2470, 0.947, 1.05, 0.96), vec4(0.2628, 1.054, 1.17, 1.04),
-    vec4(0.2797, 0.854, 0.95, 0.62), vec4(0.3034, 0.825, 0.92, 0.31),
-    vec4(0.3216, 1.004, 1.12, 0.35), vec4(0.3378, 1.035, 1.15, 0.58),
-    vec4(0.3563, 0.867, 0.96, 0.64), vec4(0.3762, 0.726, 0.81, 0.44),
-    vec4(0.3905, 0.635, 0.71, 0.31), vec4(0.4048, 0.427, 0.47, 0.25),
-    vec4(0.4276, 0.209, 0.23, 0.11), vec4(0.4344, 0.084, 0.09, 0.04),
-    vec4(0.4376, 0.035, 0.04, 0.03), vec4(0.1099, 0.380, 0.42, 0.27),
-    vec4(0.1153, 0.869, 0.97, 0.50), vec4(0.1187, 1.035, 1.15, 0.67),
-    vec4(0.1248, 0.824, 0.92, 0.77), vec4(0.1344, 0.660, 0.73, 0.83),
-    vec4(0.1446, 0.703, 0.78, 0.60), vec4(0.1520, 0.899, 1.00, 0.39),
-    vec4(0.1641, 0.975, 1.08, 0.51), vec4(0.1698, 0.961, 1.07, 0.58),
-    vec4(0.1827, 0.992, 1.10, 0.81), vec4(0.1966, 1.029, 1.14, 1.43),
-    vec4(0.2084, 1.134, 1.25, 1.49), vec4(0.2230, 1.143, 1.25, 1.10),
-    vec4(0.2362, 1.072, 1.19, 1.05), vec4(0.2471, 1.010, 1.12, 0.82),
-    vec4(0.2628, 0.969, 1.08, 0.68), vec4(0.2766, 1.005, 1.12, 0.96),
-    vec4(0.2950, 0.995, 1.11, 1.05), vec4(0.3145, 0.887, 0.99, 0.97),
-    vec4(0.3409, 0.790, 0.88, 0.84), vec4(0.3613, 0.678, 0.75, 0.46),
-    vec4(0.3791, 0.414, 0.46, 0.14), vec4(0.3910, 0.167, 0.19, 0.06),
-    vec4(0.4118, 0.075, 0.08, 0.07), vec4(0.2247, 0.057, 0.15, 0.42),
-    vec4(0.2447, 0.265, 0.69, 0.86), vec4(0.2663, 0.275, 0.71, 0.65),
-    vec4(0.2730, 0.280, 0.73, 0.45), vec4(0.2923, 0.297, 0.77, 0.38),
-    vec4(0.3138, 0.211, 0.55, 0.26), vec4(0.3335, 0.127, 0.33, 0.28),
-    vec4(0.3483, 0.098, 0.26, 0.26), vec4(0.3742, 0.070, 0.18, 0.18),
-    vec4(0.4004, 0.026, 0.07, 0.12), vec4(0.4309, 0.000, 0.00, 0.05),
-    vec4(0.1473, 0.186, 0.48, 0.22), vec4(0.1577, 0.178, 0.46, 0.16),
-    vec4(0.1701, 0.224, 0.58, 0.11), vec4(0.1852, 0.294, 0.76, 0.16),
-    vec4(0.1937, 0.253, 0.66, 0.30), vec4(0.2076, 0.110, 0.28, 0.39),
-    vec4(0.2198, 0.023, 0.06, 0.22), vec4(0.2305, 0.126, 0.33, 0.26),
-    vec4(0.2500, 0.204, 0.53, 0.43), vec4(0.2616, 0.124, 0.32, 0.23),
-    vec4(0.2826, 0.067, 0.17, 0.07), vec4(0.2992, 0.167, 0.43, 0.27),
-    vec4(0.3154, 0.320, 0.83, 0.43), vec4(0.3338, 0.287, 0.74, 0.34),
-    vec4(0.3451, 0.139, 0.36, 0.19), vec4(0.3665, 0.034, 0.09, 0.11),
-    vec4(0.3863, 0.000, 0.00, 0.07), vec4(0.0880, 0.000, 0.30, 1.33),
+    vec4(0.0892, 0.107, 0.12, 0.53), vec4(0.0953, 0.414, 0.46, 0.66),
+    vec4(0.1121, 0.794, 0.88, 0.73), vec4(0.1247, 0.927, 1.03, 0.64),
+    vec4(0.1305, 0.719, 0.80, 0.53), vec4(0.1373, 0.463, 0.51, 0.56),
+    vec4(0.1440, 0.555, 0.62, 0.69), vec4(0.1517, 0.786, 0.87, 0.86),
+    vec4(0.1615, 0.875, 0.97, 0.85), vec4(0.1753, 0.917, 1.02, 0.84),
+    vec4(0.1865, 0.923, 1.03, 0.87), vec4(0.1978, 0.949, 1.05, 0.74),
+    vec4(0.2107, 0.932, 1.04, 0.60), vec4(0.2262, 0.823, 0.91, 0.64),
+    vec4(0.2422, 0.947, 1.05, 0.96), vec4(0.2576, 1.054, 1.17, 1.04),
+    vec4(0.2742, 0.854, 0.95, 0.62), vec4(0.2975, 0.825, 0.92, 0.31),
+    vec4(0.3153, 1.004, 1.12, 0.35), vec4(0.3312, 1.035, 1.15, 0.58),
+    vec4(0.3493, 0.867, 0.96, 0.64), vec4(0.3688, 0.726, 0.81, 0.44),
+    vec4(0.3828, 0.635, 0.71, 0.31), vec4(0.3969, 0.427, 0.47, 0.25),
+    vec4(0.4192, 0.209, 0.23, 0.11), vec4(0.4259, 0.084, 0.09, 0.04),
+    vec4(0.4290, 0.035, 0.04, 0.03), vec4(0.1077, 0.380, 0.42, 0.27),
+    vec4(0.1130, 0.869, 0.97, 0.50), vec4(0.1164, 1.035, 1.15, 0.67),
+    vec4(0.1224, 0.824, 0.92, 0.77), vec4(0.1318, 0.660, 0.73, 0.83),
+    vec4(0.1418, 0.703, 0.78, 0.60), vec4(0.1490, 0.899, 1.00, 0.39),
+    vec4(0.1609, 0.975, 1.08, 0.51), vec4(0.1665, 0.961, 1.07, 0.58),
+    vec4(0.1791, 0.992, 1.10, 0.81), vec4(0.1927, 1.029, 1.14, 1.43),
+    vec4(0.2043, 1.134, 1.25, 1.49), vec4(0.2186, 1.143, 1.25, 1.10),
+    vec4(0.2316, 1.072, 1.19, 1.05), vec4(0.2423, 1.010, 1.12, 0.82),
+    vec4(0.2576, 0.969, 1.08, 0.68), vec4(0.2712, 1.005, 1.12, 0.96),
+    vec4(0.2892, 0.995, 1.11, 1.05), vec4(0.3083, 0.887, 0.99, 0.97),
+    vec4(0.3342, 0.790, 0.88, 0.84), vec4(0.3542, 0.678, 0.75, 0.46),
+    vec4(0.3717, 0.414, 0.46, 0.14), vec4(0.3833, 0.167, 0.19, 0.06),
+    vec4(0.4037, 0.075, 0.08, 0.07), vec4(0.2203, 0.057, 0.15, 0.42),
+    vec4(0.2399, 0.265, 0.69, 0.86), vec4(0.2611, 0.275, 0.71, 0.65),
+    vec4(0.2676, 0.280, 0.73, 0.45), vec4(0.2866, 0.297, 0.77, 0.38),
+    vec4(0.3076, 0.211, 0.55, 0.26), vec4(0.3270, 0.127, 0.33, 0.28),
+    vec4(0.3415, 0.098, 0.26, 0.26), vec4(0.3669, 0.070, 0.18, 0.18),
+    vec4(0.3925, 0.026, 0.07, 0.12), vec4(0.4225, 0.000, 0.00, 0.05),
+    vec4(0.1444, 0.186, 0.48, 0.22), vec4(0.1546, 0.178, 0.46, 0.16),
+    vec4(0.1668, 0.224, 0.58, 0.11), vec4(0.1816, 0.294, 0.76, 0.16),
+    vec4(0.1899, 0.253, 0.66, 0.30), vec4(0.2035, 0.110, 0.28, 0.39),
+    vec4(0.2155, 0.023, 0.06, 0.22), vec4(0.2260, 0.126, 0.33, 0.26),
+    vec4(0.2451, 0.204, 0.53, 0.43), vec4(0.2565, 0.124, 0.32, 0.23),
+    vec4(0.2771, 0.067, 0.17, 0.07), vec4(0.2933, 0.167, 0.43, 0.27),
+    vec4(0.3092, 0.320, 0.83, 0.43), vec4(0.3273, 0.287, 0.74, 0.34),
+    vec4(0.3383, 0.139, 0.36, 0.19), vec4(0.3593, 0.034, 0.09, 0.11),
+    vec4(0.3787, 0.000, 0.00, 0.07), vec4(0.0880, 0.000, 0.30, 1.33),
     vec4(0.0700, 0.000, 0.63, 1.76), vec4(0.0650, 0.000, 1.20, 1.29),
     vec4(0.0680, 0.000, 1.23, 0.78), vec4(0.0805, 0.000, 1.07, 1.22),
     vec4(0.1120, 0.000, 0.80, 0.77), vec4(0.0800, 0.000, 0.37, 2.04),
@@ -348,6 +367,10 @@ const ivec4 INFO[6] = ivec4[6](
     ivec4(0, 27, 180, 15), ivec4(27, 24, 15, 15), ivec4(51, 11, 300, 15), ivec4(62, 17, 30, 15), ivec4(79, 6, 60, 30), ivec4(85, 6, 240, 30));
 const float BASE[8] = float[8](0.259, 0.181, 0.473, 0.353, 0.347, 0.224, 0.141, 0.108);   // profil radialny dysku
 const vec2 W_MAIN  = vec2(0.0270, 0.0220);   // szerokość poświaty do wewnątrz / na zewnątrz
+#define STR_S 0.85
+#define STR_P 0.45
+#define STR_G 1.3
+#define STR_D 0.30
 const vec2 W_MINOR = vec2(0.0279, 0.0145);
 
 float hash12(vec2 p)
@@ -441,6 +464,14 @@ void main(){
   float band = best * smoothstep(0.47, 0.36, r) * smoothstep(0.06, 0.10, r);
   float gaps = smoothstep(0.34, 0.60, fbm(p * 21.0 + 70.0, 4));
   band *= mix(0.25 + 0.95 * gaps, 0.75 + 0.35 * gaps, step(0.95, bMain));
+  // cienkie pasma między ramionami i odgałęzienia biegnące pod dużym kątem do spirali (pióra, mostki)
+  vec4 S = texelFetch(strT, ivec2(gl_FragCoord.xy), 0);
+  float sr = smoothstep(0.09, 0.13, r) * smoothstep(0.52, 0.45, r);
+  float brk2 = 0.45 + 0.75 * smoothstep(0.30, 0.62, fbm(p * 70.0 + 140.0, 4));
+  float str = max(S.r * STR_S * smoothstep(0.50, 0.43, r), S.g * STR_P * smoothstep(0.42, 0.34, r)) * sr * brk2;
+  band = max(band, str);
+  glow += STR_G * str;
+  bPk = max(bPk, 0.35 * S.g * sr * smoothstep(0.42, 0.34, r));
   float wig = (fbm(p * 45.0 + 60.0, 5) - 0.5) * 0.020;
   float ld  = bd + 0.002 - wig;
   float brk = smoothstep(0.36, 0.58, fbm(p * 38.0 + 80.0, 4));
@@ -448,6 +479,7 @@ void main(){
   float lane = exp(-ld * ld / 9.0e-6) * brk;
   float tau = min(bSp, 1.1) * (1.0 * lane + 0.6 * fil * exp(-ld * ld / 6.0e-5) * (0.3 + brk)) * bMain;
   tau *= smoothstep(0.06, 0.10, r);
+  tau += STR_D * S.b * sr * brk2;
   o = vec4(clamp(glow / 4.0, 0.0, 1.0), clamp(band, 0.0, 1.0), clamp(tau / 2.0, 0.0, 1.0), clamp(bPk / 2.0, 0.0, 1.0));
 }
 </script>
@@ -603,10 +635,27 @@ const nzTex=gl.createTexture();gl.bindTexture(gl.TEXTURE_3D,nzTex);gl.pixelStore
 gl.texImage3D(gl.TEXTURE_3D,0,gl.R8,NZ,NZ,NZ,0,gl.RED,gl.UNSIGNED_BYTE,nzData);
 for(const p of [gl.TEXTURE_MIN_FILTER,gl.TEXTURE_MAG_FILTER])gl.texParameteri(gl.TEXTURE_3D,p,gl.LINEAR);
 for(const p of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T,gl.TEXTURE_WRAP_R])gl.texParameteri(gl.TEXTURE_3D,p,gl.REPEAT);
+// --- pasma i odgałęzienia: odcinki odczytane z mapy, rysowane raz do tekstury (mieszanie MAX)
+const STR_B64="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JgAmACYAJgAmAEsASwBLANkA2QDZANkA2QDZANkA2QDZAJEAkQCRAJEAhQCFAIUAhQBSAFIAUgC3ALcAtwC3AP8CoQChAKEAoQChAKEAoQChAKEAoQChACYAJgAmAP8CYwBjAGMAYwBjAKMAowCjAOwA7ADsAOwA7ADsAOwA7ADsAOwA7ADsAOwA7ADsAKUApQClAGkAaQBpAGkAaQAmACYAJgDCAMIAwgDCAMIAwgDCAMIAwgDCAMIAwgCUAJQAJgAmACYAJgAmACYAJgCTAJMAkwD/AP8A/wD/AP8AlgCWAFUAVQBiAGIAYgB6AHoAegB6AJMAkwCTAH0AfQB9AH0AsQCxALEAsQCxALEAsQCxALEAsQCxALEAkQCRAJEAkQCRAIIAggCCAL8AvwC/AMEAwQDBAMEAwQDBAMEAcwJLAEsASwBLAEsAagBqAGoAagDSANIA0gDSANIA0gDSANIA0gDSANIA0gDSAC0ALQAtAC0ALQAtAC0ALQAtAGQAZABkAGQAZABkAGQAZAC7ALsAuwC7ALsAuwC7ALsAuwC7ALsAuwBNAE0ATQBNANcA1wDXANcA1wDXAPwC/AJfAF8AXwBfAF8AXwBfAF8AXwBfACYAJgAmACYAJgAmACYAJgAmACYAJgAmACYAJgAvAC8ALwAvAC8ALwDIAMgAyADIAFkCWQJZAoQAhACGAIYAhgCGAIYAhgC/AL8AvwC/AL8AvwA6AjoCOgJHAEcARwBHAEcARwCcApwCuwC7AHECcQKFAIUAhQCFAIUAhQCFAIUAhQD/AP8A/wCSAJIAkgCSAFMAUwBTAFMAUwAmACYAJgAmAFwCXAJcAqYApgCmAKYApgCmAKYApgCmAKYApgCmAI0CjQKNApkAmQCZAJkA3AKhAKEAJgAmACYAJgAmACYAJgAmAJcAlwCXAJcAlwCXAJcAlwCXAJcAlwCXAJcAlwCXAKAAoACgAKAAlwCXAJcAlwCXAJcAlwB0AHQAdAB0AHQAdAB0AHQAdAB0AHQAdAB0ALEAsQCxALEAsQCxALEAsQDyAPIA8gDyAPIA8gDyAPIAyQDJAMkAyQDJAMkAyQDJAMkAyQDJAMkAyQDJAMkAyQDJAMkAyQD/Af8B/wH/AcQCxALEAt8B3wHfAd8BZQFlAWUBeAF4AXgBeAH/Af8BSgFKAf8B/wH/Af8B/wHBAcEB/wH/Af8B/wH/AcwB/wH/Af8BfAF8AXwBfAF8AXwB/QH9AcYBxgHUAdQB1AFlAWUBZQG+Ab4BhwGHAU4BTgFOAdgB2AHYAasBqwGrAToCOgKMAYwBTgFOAXECcQL/Af8B/wH/Af8B/wGWAZYBlgGWAZYB/wH/Af8BXQH/Af8B/wH/AW8B/wH/Ac8BzwHPAc8B/wH/AYMBgwF4AXgB/wH/Af8B/gH+Af4BbQFtAUoCSgJRAVEBUQFRAZQBlAGUAWcCZwJnAl4CXgJeAogBiAG+Ab4BvgG+Af8B/wF0AXQBpAGkAaQBpAFGAUYBTQJNAv8B/wH/Af8B/wH/Af8B/wH/Af8BwAHAAcABPAE8AfgB+AH/Af8BwgHCAdEC0QLRAkQBRAFfAV8BXwFfAYwBjAH/Af8B/wGMAYwBjAEmASYBYgFiAWIBYgH/Af8B/wEmASYBOAGiAaIBogGiAaIB/AH8AfwB/AH/Af8B/wGcApwCuQG5AXQBdAF0AXQBdAFoAmgCaAJoAmgCZgFmAUkCSQJJArcBtwG3AbcBWgFaAVoB/wGiAaIBogGiAeYB5gHjAccBxwF+AX4BfgFoAmgCaAJoAmgCWQFZASYBJgH/Af8B/wE6AToBOgE6AUsBSwH/AXsB/wEvAS8B/wH/Af8B/wH/AXABcAFwASgBKAEmASYBJgEmAekB6QHpAbIBsgGyAcgByAHIAcgByAHIATsBOwE7Af8B/wH/Af8B/wH/Af8BWAFYAf8B/wH/Af8B/wH/AVABUAFQAf8B/wH/Af8B/wH/AU8BTwFPAU8B/wH/AT0BPQE9AS0BLQEtAf8B/wH/Af8B/wH/AUsBSwF3AXcBdwF5AXkBigI2ATYBNgEwATABMAGjAaMBJgEmASYBJgEmAVABUAFbAVsBjwGPAY8BkwGTASYB";
+const strTex=gl.createTexture();
+{const raw=Uint8Array.from(atob(STR_B64),c=>c.charCodeAt(0)),n=raw.length/10|0,q=new Int16Array(raw.buffer,0,n*4),sb=raw.subarray(n*8);
+ const v=new Float32Array(n*6*10),W=0.014;let k=0;
+ for(let i=0;i<n;i++){const x0=q[i*4]/32767*0.6,y0=q[i*4+1]/32767*0.6,x1=q[i*4+2]/32767*0.6,y1=q[i*4+3]/32767*0.6;
+  let dx=x1-x0,dy=y1-y0;const L=Math.hypot(dx,dy)||1e-6;dx/=L;dy/=L;const nx=-dy*W,ny=dx*W,ex=dx*W,ey=dy*W;
+  const c=[[x0-ex+nx,y0-ey+ny],[x0-ex-nx,y0-ey-ny],[x1+ex+nx,y1+ey+ny],[x1+ex-nx,y1+ey-ny]];
+  for(const j of [0,1,2,2,1,3]){v.set([c[j][0],c[j][1],0,0,x0,y0,x1,y1,sb[i*2]/255,sb[i*2+1]],k);k+=10;}}
+ const pS=prog($('strVS'),$('strFS')),va=gl.createVertexArray(),bf=gl.createBuffer();gl.bindVertexArray(va);gl.bindBuffer(gl.ARRAY_BUFFER,bf);gl.bufferData(gl.ARRAY_BUFFER,v,gl.STATIC_DRAW);
+ gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,4,gl.FLOAT,false,40,0);gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,4,gl.FLOAT,false,40,16);gl.enableVertexAttribArray(2);gl.vertexAttribPointer(2,2,gl.FLOAT,false,40,32);
+ gl.bindTexture(gl.TEXTURE_2D,strTex);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,1024,1024,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
+ for(const p of [gl.TEXTURE_MIN_FILTER,gl.TEXTURE_MAG_FILTER])gl.texParameteri(gl.TEXTURE_2D,p,gl.NEAREST);
+ const f=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,f);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,strTex,0);
+ gl.viewport(0,0,1024,1024);gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT);gl.enable(gl.BLEND);gl.blendEquation(gl.MAX);gl.blendFunc(gl.ONE,gl.ONE);
+ gl.useProgram(pS);gl.drawArrays(gl.TRIANGLES,0,n*6);gl.disable(gl.BLEND);gl.blendEquation(gl.FUNC_ADD);
+ gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.deleteFramebuffer(f);gl.bindVertexArray(null);}
 // --- pole ramion spiralnych: liczone raz na GPU z parametrycznego opisu ramion
 const FS=1024,fldTex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,fldTex);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,FS,FS,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
 {const f=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,f);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,fldTex,0);
- gl.viewport(0,0,FS,FS);gl.useProgram(pBake);gl.bindVertexArray(vaoQ);gl.drawArrays(gl.TRIANGLES,0,3);
+ gl.viewport(0,0,FS,FS);gl.useProgram(pBake);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,strTex);gl.uniform1i(pBake.u.strT,0);gl.bindVertexArray(vaoQ);gl.drawArrays(gl.TRIANGLES,0,3);
  var fldPx=new Uint8Array(FS*FS*4);gl.readPixels(0,0,FS,FS,gl.RGBA,gl.UNSIGNED_BYTE,fldPx);gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.deleteFramebuffer(f);}
 gl.bindTexture(gl.TEXTURE_2D,fldTex);gl.generateMipmap(gl.TEXTURE_2D);
 gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
